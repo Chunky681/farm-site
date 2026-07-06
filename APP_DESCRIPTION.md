@@ -1,0 +1,3 @@
+This app is a private farm console for tracking hay fields across the core work of a growing season. It lets a farm record field details, map field boundaries, log rain gauge readings, track mowing and baling harvests, monitor fertilizer timing, and view weather-based mowing windows using recent and forecast rain, wind, and temperature data.
+
+It is built for small farms, hay producers, and field managers who need a practical field notebook that works like an operations dashboard. The main user is someone deciding when to mow, bale, fertilize, or review field performance, especially when rain timing and field-by-field records matter more than generic farm management software.

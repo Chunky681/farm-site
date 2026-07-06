@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Hayfield Log">
+  <rect width="256" height="256" rx="48" fill="#314f3f"/>
+  <path d="M50 154c22-30 47-45 75-45 34 0 58 22 82 61H50Z" fill="#9bb85f"/>
+  <path d="M40 178h176v24H40z" fill="#d9a441"/>
+  <path d="M72 88c18-24 36-36 56-36s38 12 56 36" fill="none" stroke="#f8df7d" stroke-width="18" stroke-linecap="round"/>
+  <path d="M73 133h110M89 158h78" stroke="#f6f1e8" stroke-width="12" stroke-linecap="round"/>
+</svg>

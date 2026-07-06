@@ -1,0 +1,5 @@
+key,value,notes
+farmName,Hayfield Log,Displayed in the app header
+defaultLatitude,,Optional farm center latitude
+defaultLongitude,,Optional farm center longitude
+weatherProvider,Open-Meteo,No API key required
