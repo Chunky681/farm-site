@@ -1,1 +1,1 @@
-id,name,acres,forageType,color,latitude,longitude,boundaryJson,targetYieldTonsPerAcre,fertilizerIntervalDays,active,notes,createdAt,updatedAt
+id,name,acres,color,latitude,longitude,boundaryJson,fertilizerIntervalDays,active,notes,createdAt,updatedAt

@@ -1,23 +1,24 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
   AlertCircle,
+  Bell,
   Beaker,
+  CalendarDays,
+  ChevronDown,
   CircleCheck,
   ClipboardList,
+  Cloud,
   CloudRain,
   CloudSun,
   Droplets,
+  Home,
   Leaf,
   Map,
   Package,
   Plus,
-  RefreshCcw,
   Save,
   Scissors,
-  Settings,
   Trash2,
-  Wifi,
-  WifiOff,
   type LucideIcon,
 } from 'lucide-react';
 import { FieldMap } from './components/FieldMap';
@@ -40,11 +41,12 @@ import {
   getSheetConfig,
   upsertRemoteRecord,
 } from './lib/sheetsClient';
-import { createId, loadFarmData, resetFarmData, saveFarmData } from './lib/storage';
+import { createId, loadFarmData, saveFarmData } from './lib/storage';
 import { fetchFieldWeather, type FieldWeather, type MowWindow, type WeatherDay } from './lib/weather';
 import type { FarmData, FertilizerLog, Field, Harvest, LatLngPoint, RainLog, SheetName } from './types';
 
 type MainTab = 'rain' | 'harvest' | 'planner';
+type AppScreen = 'home' | 'fields' | 'weather' | 'planner';
 type SyncStatus = 'local' | 'syncing' | 'online' | 'error';
 type WeatherLoadState = {
   status: 'loading' | 'ready' | 'error';
@@ -55,6 +57,25 @@ type WeatherLoadState = {
 
 const fieldColors = ['#5f8f3f', '#3d7b8f', '#c58b2d', '#8b5d3b', '#734c91', '#a84d3d'];
 const ALL_FIELDS_VALUE = '__all_fields__';
+const appNavItems: Array<{ id: AppScreen; label: string; icon: LucideIcon }> = [
+  { id: 'home', label: 'Home', icon: Home },
+  { id: 'fields', label: 'Fields', icon: Map },
+  { id: 'weather', label: 'Weather', icon: CloudSun },
+  { id: 'planner', label: 'Planner', icon: CalendarDays },
+];
+const appScreenMeta: Record<AppScreen, { title: string; kicker: string }> = {
+  home: { title: 'Home', kicker: 'Today at a glance' },
+  fields: { title: 'Fields', kicker: 'Boundaries, acres, and field notes' },
+  weather: { title: 'Weather', kicker: 'Forecast, rain, and drying windows' },
+  planner: { title: 'Planner', kicker: 'Mowing, fertility, and activity logs' },
+};
+
+function appScreenFromHash(): AppScreen | undefined {
+  if (typeof window === 'undefined') return undefined;
+  const hash = window.location.hash.replace('#', '');
+  if (hash === 'dashboard') return 'home';
+  return appNavItems.some((item) => item.id === hash) ? (hash as AppScreen) : undefined;
+}
 
 function makeFieldDraft(): Field {
   const now = new Date().toISOString();
@@ -62,10 +83,8 @@ function makeFieldDraft(): Field {
     id: createId('field'),
     name: '',
     acres: 0,
-    forageType: 'Mixed grass',
     color: fieldColors[0],
     boundary: [],
-    targetYieldTonsPerAcre: 2.5,
     fertilizerIntervalDays: 50,
     active: true,
     notes: '',
@@ -80,6 +99,7 @@ function weatherPointKey(fieldId: string, point: LatLngPoint) {
 
 function App() {
   const [data, setData] = useState<FarmData>(() => loadFarmData());
+  const [appScreen, setAppScreenState] = useState<AppScreen>(() => appScreenFromHash() ?? 'home');
   const [mainTab, setMainTab] = useState<MainTab>('rain');
   const [selectedFieldId, setSelectedFieldId] = useState<string | undefined>();
   const [fieldDraft, setFieldDraft] = useState<Field>(() => makeFieldDraft());
@@ -92,6 +112,7 @@ function App() {
   const [weatherByField, setWeatherByField] = useState<Record<string, FieldWeather>>({});
   const [weatherLoadByField, setWeatherLoadByField] = useState<Record<string, WeatherLoadState>>({});
   const [weatherRetryNonce, setWeatherRetryNonce] = useState(0);
+  const [isFieldPanelOpen, setIsFieldPanelOpen] = useState(false);
   const [harvestDraft, setHarvestDraft] = useState({
     fieldId: '',
     mowDate: todayISO(),
@@ -116,9 +137,15 @@ function App() {
     cost: '',
     notes: '',
   });
-  const [settingsDraft, setSettingsDraft] = useState(data.settings);
   const autoSyncedRef = useRef(false);
   const weatherRequestsRef = useRef(new Set<string>());
+
+  const setAppScreen = useCallback((screen: AppScreen) => {
+    setAppScreenState(screen);
+    if (typeof window !== 'undefined' && window.location.hash !== `#${screen}`) {
+      window.history.replaceState(null, '', `#${screen}`);
+    }
+  }, []);
 
   const activeFields = useMemo(() => data.fields.filter((field) => field.active), [data.fields]);
   const selectedSavedField = activeFields.find((field) => field.id === selectedFieldId);
@@ -217,6 +244,16 @@ function App() {
   }, [activeFields, isCreatingField, selectedFieldId]);
 
   useEffect(() => {
+    function syncScreenFromHash() {
+      const nextScreen = appScreenFromHash();
+      if (nextScreen) setAppScreenState(nextScreen);
+    }
+
+    window.addEventListener('hashchange', syncScreenFromHash);
+    return () => window.removeEventListener('hashchange', syncScreenFromHash);
+  }, []);
+
+  useEffect(() => {
     if (isCreatingField) return;
     const fieldToEdit = selectedSavedField ?? activeFields[0];
     if (!fieldToEdit) return;
@@ -248,10 +285,6 @@ function App() {
     rainDraft.fieldId,
     selectedFieldId,
   ]);
-
-  useEffect(() => {
-    setSettingsDraft(data.settings);
-  }, [data.settings]);
 
   useEffect(() => {
     if (!sheetConfig || autoSyncedRef.current) return;
@@ -319,7 +352,6 @@ function App() {
       acres: calculatedAcres || Number(field.acres || 0),
       latitude: weatherPoint?.lat,
       longitude: weatherPoint?.lng,
-      targetYieldTonsPerAcre: Number(field.targetYieldTonsPerAcre || 0),
       fertilizerIntervalDays: Number(field.fertilizerIntervalDays || 45),
       active: true,
       createdAt: field.createdAt || now,
@@ -336,6 +368,7 @@ function App() {
     commit(next);
     setSelectedFieldId(stamped.id);
     setIsCreatingField(false);
+    setIsFieldPanelOpen(false);
     setFieldFormError('');
     void pushRecord('Fields', stamped);
   }
@@ -498,31 +531,6 @@ function App() {
     void deleteRecord('Fertilizer', id);
   }
 
-  function saveSettings() {
-    const next = {
-      ...data,
-      settings: {
-        ...settingsDraft,
-        defaultLatitude: settingsDraft.defaultLatitude
-          ? Number(settingsDraft.defaultLatitude)
-          : undefined,
-        defaultLongitude: settingsDraft.defaultLongitude
-          ? Number(settingsDraft.defaultLongitude)
-          : undefined,
-      },
-    };
-    commit(next);
-    setSync({ status: getSheetConfig(next.settings) ? 'online' : 'local', message: 'Settings saved' });
-  }
-
-  function hardReset() {
-    if (!window.confirm('Reset local app data?')) return;
-    const next = resetFarmData();
-    setData(next);
-    setSettingsDraft(next.settings);
-    setSelectedFieldId(next.fields[0]?.id);
-  }
-
   function bestWindowForField(fieldId: string) {
     return weatherByField[fieldId]?.windows?.[0];
   }
@@ -548,27 +556,131 @@ function App() {
     setWeatherRetryNonce((value) => value + 1);
   }
 
-  return (
-    <div className="app-shell">
-      <main className="main">
-        <header className="topbar">
-          <div>
-            <div className="topbar-kicker">
-              <span className="brand-inline">
-                <span className="brand-mark">
-                  <Leaf size={20} />
-                </span>
-                <span>{data.settings.farmName || 'Hayfield Log'}</span>
-              </span>
-              <span className="eyebrow">{new Intl.DateTimeFormat(undefined, { dateStyle: 'full' }).format(new Date())}</span>
-            </div>
-            <h1>Farm Console</h1>
-          </div>
-          <SyncBadge status={sync.status} message={sync.message} />
-        </header>
+  function renderActiveScreen() {
+    if (appScreen === 'home') return renderDashboard();
+    if (appScreen === 'fields') return renderFields();
+    if (appScreen === 'weather') return renderRain();
+    return renderPlanner();
+  }
 
-        {renderMain()}
+  function navigateFromRail(screen: AppScreen) {
+    if (screen !== 'fields' && isCreatingField) {
+      cancelFieldDraft();
+    }
+    setAppScreen(screen);
+    if (screen !== 'fields') {
+      setIsFieldPanelOpen(false);
+    }
+  }
+
+  function openFieldSelectorFromRail() {
+    if (isCreatingField) {
+      cancelFieldDraft();
+      setIsFieldPanelOpen(true);
+      return;
+    }
+    setIsFieldPanelOpen((open) => !open);
+  }
+
+  function closeFieldSelector() {
+    setIsFieldPanelOpen(false);
+  }
+
+  function chooseField(fieldId: string) {
+    selectSavedField(fieldId);
+    closeFieldSelector();
+  }
+
+  function renderFieldSelectorList() {
+    return (
+      <div className="field-list">
+        {activeFields.length ? (
+          activeFields.map((field) => (
+            <button
+              type="button"
+              key={field.id}
+              className={selectedField?.id === field.id ? 'field-pill active' : 'field-pill'}
+              onClick={() => chooseField(field.id)}
+            >
+              <span className="color-dot" style={{ background: field.color }} />
+              <span>{field.name}</span>
+              <small>{formatNumber(getCalculatedFieldAcres(field), 2)} ac</small>
+            </button>
+          ))
+        ) : (
+          <EmptyState icon={Map} title="No fields yet" />
+        )}
+      </div>
+    );
+  }
+
+  function renderGlobalFieldSelector() {
+    if (!isFieldPanelOpen || appScreen === 'fields') return null;
+
+    return (
+      <div className="field-picker-layer" onClick={closeFieldSelector}>
+        <aside
+          className="panel field-editor field-picker-panel"
+          role="dialog"
+          aria-label="Select field"
+          onClick={(event) => event.stopPropagation()}
+        >
+          <PanelHeader icon={Map} title="Select fields" actionLabel="Close" onAction={closeFieldSelector} />
+          {renderFieldSelectorList()}
+        </aside>
+      </div>
+    );
+  }
+
+  const currentScreenMeta = appScreenMeta[appScreen];
+  const todayLabel = new Intl.DateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }).format(new Date());
+
+  return (
+    <div className={appScreen === 'fields' ? 'app-shell field-mode' : 'app-shell'}>
+      <FieldWorkspaceNav
+        activeScreen={appScreen}
+        fieldPanelOpen={isFieldPanelOpen}
+        onNavigate={navigateFromRail}
+        onSelectFields={openFieldSelectorFromRail}
+      />
+      <main className="main">
+        {appScreen !== 'fields' && (
+          <>
+            <header className="mobile-masthead">
+              <span className="brand-mark">
+                <Leaf size={20} />
+              </span>
+              <button type="button" className="icon-button" title="Notifications">
+                <Bell size={18} />
+              </button>
+            </header>
+
+            <header className="topbar">
+              <div>
+                <div className="topbar-kicker">
+                  <span className="brand-inline">
+                    <span className="brand-mark">
+                      <Leaf size={20} />
+                    </span>
+                    <span>{data.settings.farmName || 'Hayfield Log'}</span>
+                  </span>
+                  <span className="eyebrow">{appScreen === 'home' ? 'Good morning' : currentScreenMeta.kicker}</span>
+                </div>
+                <h1>
+                  {appScreen === 'home' ? data.settings.farmName || 'Hayfield Log' : currentScreenMeta.title}
+                  {appScreen === 'home' && (
+                    <ChevronDown size={22} aria-hidden="true" />
+                  )}
+                </h1>
+                <p>{todayLabel}</p>
+              </div>
+            </header>
+          </>
+        )}
+
+        {renderActiveScreen()}
       </main>
+      {renderGlobalFieldSelector()}
     </div>
   );
 
@@ -659,14 +771,6 @@ function App() {
                     : 'Boundary needed'}
                 </small>
               </div>
-              <label>
-                Forage
-                <input value={fieldDraft.forageType} onChange={(event) => setFieldDraft({ ...fieldDraft, forageType: event.target.value })} />
-              </label>
-              <label>
-                Target tons/ac
-                <input type="number" min="0" step="0.1" value={fieldDraft.targetYieldTonsPerAcre} onChange={(event) => setFieldDraft({ ...fieldDraft, targetYieldTonsPerAcre: Number(event.target.value) })} />
-              </label>
               <label>
                 Fertility interval
                 <input type="number" min="1" step="1" value={fieldDraft.fertilizerIntervalDays} onChange={(event) => setFieldDraft({ ...fieldDraft, fertilizerIntervalDays: Number(event.target.value) })} />
@@ -761,7 +865,7 @@ function App() {
                     <dl className="mini-stats">
                       <div>
                         <dt>Avg yield</dt>
-                        <dd>{formatNumber(currentStats.averageTonsPerAcre, 2)} tons/ac</dd>
+                        <dd>{formatNumber(currentStats.averageTonsPerAcre, 2)} avg yield</dd>
                       </div>
                       <div>
                         <dt>Rain 7 days</dt>
@@ -925,63 +1029,126 @@ function App() {
   function renderDashboard() {
     const recentHarvests = data.harvests.slice(0, 4);
     const dueFields = activeFields.filter((field) => getFieldStats(field, data).fertilizerDue);
+    const featuredField = selectedField ?? activeFields[0];
+    const featuredStats = featuredField ? getFieldStats(featuredField, data) : undefined;
     const bestWindows = activeFields
       .map((field) => ({ field, window: bestWindowForField(field.id) }))
       .filter((item): item is { field: Field; window: MowWindow } => Boolean(item.window))
       .sort((a, b) => b.window.score - a.window.score);
+    const nextWindow = bestWindows[0]?.window;
+    const nextWindowField = bestWindows[0]?.field;
+    const harvestedAcres = data.harvests.reduce((total, harvest) => {
+      const field = activeFields.find((item) => item.id === harvest.fieldId);
+      return total + (field ? getCalculatedFieldAcres(field) : 0);
+    }, 0);
 
     return (
-      <section className="page-grid">
-        <div className="metric-grid">
-          <MetricCard icon={Map} label="Active fields" value={summary.fieldCount.toString()} detail={`${formatNumber(summary.acres)} acres`} />
-          <MetricCard icon={Package} label="Season yield" value={`${formatNumber(summary.seasonTons)} tons`} detail={`${formatNumber(summary.avgTonsPerAcre)} tons/ac`} />
-          <MetricCard icon={Droplets} label="Manual rain" value={`${formatNumber(summary.rain7)} in`} detail="last 7 days" />
-          <MetricCard icon={Beaker} label="Fertility flags" value={summary.fertilizerDueCount.toString()} detail="fields to review" />
+      <section className="dashboard-grid">
+        <div className="dashboard-primary">
+          <div className="glance-stack">
+            <InsightCard
+              icon={CloudSun}
+              title="Next mowing window"
+              value={nextWindow ? formatWindowRange(nextWindow) : 'No window yet'}
+              detail={nextWindow ? `${nextWindowField?.name ?? 'Field'} - ${nextWindow.label} conditions` : 'Draw field boundaries for scoring'}
+              score={nextWindow?.score}
+            />
+            <InsightCard
+              icon={CloudRain}
+              title="Recent rain"
+              value={`${formatNumber(featuredStats?.latestRain7 ?? summary.rain7, 2)} in`}
+              detail={featuredField ? `${featuredField.name} - last 7 days` : 'last 7 days'}
+            />
+            <InsightCard
+              icon={Scissors}
+              title="Acres harvested"
+              value={`${formatNumber(harvestedAcres || summary.acres, 1)} ac`}
+              detail={`${formatNumber(summary.seasonTons, 1)} tons this season`}
+              sparkline
+            />
+          </div>
+
+          {featuredField ? (
+            <button
+              type="button"
+              className="field-highlight"
+              onClick={() => {
+                selectSavedField(featuredField.id);
+                setAppScreen('fields');
+              }}
+            >
+              <span className="color-dot" style={{ background: featuredField.color }} />
+              <span>
+                <small>Field highlight</small>
+                <strong>{featuredField.name}</strong>
+                <em>{formatNumber(getCalculatedFieldAcres(featuredField), 2)} acres mapped</em>
+              </span>
+              <span>
+                <strong>{formatNumber(featuredStats?.averageTonsPerAcre ?? 0, 2)}</strong>
+                <small>avg yield</small>
+              </span>
+            </button>
+          ) : (
+            <EmptyState icon={Map} title="Add your first field" actionLabel="Create field" onAction={() => setAppScreen('fields')} />
+          )}
         </div>
 
-        <div className="two-column">
-          <section className="panel">
-            <PanelHeader icon={CloudSun} title="Mow Windows" actionLabel="Planner" onAction={() => setMainTab('planner')} />
-            <div className="stack">
-              {bestWindows.length ? (
-                bestWindows.slice(0, 3).map(({ field, window }) => (
-                  <WindowRow key={field.id} field={field} window={window} />
-                ))
-              ) : (
-                <EmptyState icon={CloudSun} title="Draw field boundaries to score weather windows" />
-              )}
-            </div>
-          </section>
+        <section className="dashboard-map-panel">
+          <AerialFieldPreview
+            field={featuredField}
+            acres={featuredField ? getCalculatedFieldAcres(featuredField) : summary.acres}
+            yieldValue={featuredStats?.averageTonsPerAcre ?? summary.avgTonsPerAcre}
+            onOpen={() => {
+              if (featuredField) selectSavedField(featuredField.id);
+              setAppScreen('fields');
+            }}
+          />
+        </section>
 
-          <section className="panel">
-            <PanelHeader icon={Beaker} title="Fertilizer Watch" actionLabel="Planner" onAction={() => setMainTab('planner')} />
-            <div className="stack">
-              {dueFields.length ? (
-                dueFields.map((field) => {
-                  const stats = getFieldStats(field, data);
-                  return (
-                    <div className="list-row" key={field.id}>
-                      <span className="color-dot" style={{ background: field.color }} />
-                      <div>
-                        <strong>{field.name}</strong>
-                        <span>
-                          {stats.latestHarvest
-                            ? `Last baled ${formatDate(stats.latestHarvest.baleDate)}`
-                            : 'No harvest logged'}
-                        </span>
-                      </div>
+        <section className="panel dashboard-list-panel">
+          <PanelHeader icon={CloudSun} title="Mow Windows" actionLabel="Planner" onAction={() => setAppScreen('planner')} />
+          <div className="stack">
+            {bestWindows.length ? (
+              bestWindows.slice(0, 3).map(({ field, window }) => (
+                <WindowRow key={field.id} field={field} window={window} />
+              ))
+            ) : (
+              <EmptyState icon={CloudSun} title="No scored windows yet" />
+            )}
+          </div>
+        </section>
+
+        <section className="panel dashboard-list-panel">
+          <PanelHeader icon={Beaker} title="Fertilizer Watch" actionLabel="Planner" onAction={() => setAppScreen('planner')} />
+          <div className="stack">
+            {dueFields.length ? (
+              dueFields.map((field) => {
+                const stats = getFieldStats(field, data);
+                return (
+                  <div className="list-row" key={field.id}>
+                    <span className="color-dot" style={{ background: field.color }} />
+                    <div>
+                      <strong>{field.name}</strong>
+                      <span>
+                        {stats.latestHarvest
+                          ? `Last baled ${formatDate(stats.latestHarvest.baleDate)}`
+                          : 'No harvest logged'}
+                      </span>
                     </div>
-                  );
-                })
-              ) : (
-                <EmptyState icon={CircleCheck} title="No fields flagged today" />
-              )}
-            </div>
-          </section>
-        </div>
+                  </div>
+                );
+              })
+            ) : (
+              <EmptyState icon={CircleCheck} title="No fields flagged today" />
+            )}
+          </div>
+        </section>
 
-        <section className="panel">
-          <PanelHeader icon={ClipboardList} title="Recent Harvests" actionLabel="Add" onAction={() => setMainTab('harvest')} />
+        <section className="panel dashboard-wide-panel">
+          <PanelHeader icon={ClipboardList} title="Recent Harvests" actionLabel="Add" onAction={() => {
+            setAppScreen('planner');
+            setMainTab('harvest');
+          }} />
           <div className="record-list">
             {recentHarvests.length ? (
               recentHarvests.map((harvest) => (
@@ -997,118 +1164,126 @@ function App() {
   }
 
   function renderFields() {
+    function createFieldFromMap() {
+      if (!isCreatingField) {
+        startFieldDraft();
+      }
+      setIsFieldPanelOpen(true);
+    }
+
     return (
-      <section className="fields-layout">
-        <div className="map-panel">
-          <FieldMap
-            fields={mapFields}
-            selectedFieldId={selectedField?.id}
-            onSelectField={(fieldId) => {
-              if (isCreatingField && fieldId === fieldDraft.id) {
-                setSelectedFieldId(fieldId);
-              } else {
-                selectSavedField(fieldId);
-              }
-            }}
-            onBoundaryChange={updateFieldBoundary}
-          />
-        </div>
+      <section className="field-workspace">
+        <FieldMap
+          fields={mapFields}
+          selectedFieldId={selectedField?.id}
+          onSelectField={(fieldId) => {
+            if (isCreatingField && fieldId === fieldDraft.id) {
+              setSelectedFieldId(fieldId);
+            } else {
+              selectSavedField(fieldId);
+            }
+          }}
+          onBoundaryChange={updateFieldBoundary}
+        />
 
-        <aside className="panel field-editor">
-          <PanelHeader
-            icon={Map}
-            title="Fields"
-            actionLabel={isCreatingField ? 'Cancel draft' : 'Add field'}
-            onAction={isCreatingField ? cancelFieldDraft : startFieldDraft}
-          />
+        <button type="button" className="map-create-button" onClick={createFieldFromMap}>
+          <Plus size={18} />
+          {isCreatingField ? 'Field details' : 'New field'}
+        </button>
 
-          <div className="field-list">
-            {activeFields.map((field) => (
-              <button
-                type="button"
-                key={field.id}
-                className={selectedField?.id === field.id ? 'field-pill active' : 'field-pill'}
-                onClick={() => selectSavedField(field.id)}
-              >
-                <span className="color-dot" style={{ background: field.color }} />
-                <span>{field.name}</span>
-                <small>{formatNumber(getCalculatedFieldAcres(field), 2)} ac</small>
-              </button>
-            ))}
-          </div>
-
-          <div className="form-grid">
-            <label>
-              Field name
-              <input
-                value={fieldDraft.name}
-                required
-                aria-invalid={Boolean(fieldFormError)}
-                onChange={(event) => {
-                  setFieldDraft({ ...fieldDraft, name: event.target.value });
-                  if (fieldFormError) setFieldFormError('');
-                }}
-              />
-            </label>
-            <div className="acre-readout" aria-live="polite">
-              <span>Calculated acres</span>
-              <strong>{formatNumber(getCalculatedFieldAcres(fieldDraft), 2)}</strong>
-              <small>
-                {fieldDraft.boundary.length >= 3
-                  ? `${fieldDraft.boundary.length} boundary points${fieldDraft.holes?.length ? `, ${fieldDraft.holes.length} exclusions` : ''}`
-                  : 'Boundary needed'}
-              </small>
+        {selectedField && (
+          <div className="selected-map-chip">
+            <span className="color-dot" style={{ background: selectedField.color }} />
+            <div>
+              <span>{isCreatingField ? 'New field draft' : 'Selected field'}</span>
+              <strong>{selectedField.name.trim() || 'Unnamed field'}</strong>
+              <small>{formatNumber(getCalculatedFieldAcres(selectedField), 2)} acres mapped</small>
             </div>
-            <label>
-              Forage
-              <input value={fieldDraft.forageType} onChange={(event) => setFieldDraft({ ...fieldDraft, forageType: event.target.value })} />
-            </label>
-            <label>
-              Target tons/ac
-              <input type="number" min="0" step="0.1" value={fieldDraft.targetYieldTonsPerAcre} onChange={(event) => setFieldDraft({ ...fieldDraft, targetYieldTonsPerAcre: Number(event.target.value) })} />
-            </label>
-            <label>
-              Fertility interval
-              <input type="number" min="1" step="1" value={fieldDraft.fertilizerIntervalDays} onChange={(event) => setFieldDraft({ ...fieldDraft, fertilizerIntervalDays: Number(event.target.value) })} />
-            </label>
-            <label className="wide">
-              Notes
-              <textarea value={fieldDraft.notes} onChange={(event) => setFieldDraft({ ...fieldDraft, notes: event.target.value })} />
-            </label>
           </div>
-          {fieldFormError && <p className="form-error">{fieldFormError}</p>}
+        )}
 
-          <div className="swatches" aria-label="Field colors">
-            {fieldColors.map((color) => (
-              <button
-                key={color}
-                type="button"
-                className={fieldDraft.color === color ? 'swatch active' : 'swatch'}
-                style={{ background: color }}
-                title={color}
-                onClick={() => setFieldDraft({ ...fieldDraft, color })}
-              />
-            ))}
-          </div>
+        {isFieldPanelOpen && (
+          <aside className="panel field-editor field-workspace-panel">
+            <PanelHeader
+              icon={Map}
+              title={isCreatingField ? 'Create field' : 'Select fields'}
+              actionLabel={isCreatingField ? 'Cancel' : 'Close'}
+              onAction={() => {
+                if (isCreatingField) cancelFieldDraft();
+                setIsFieldPanelOpen(false);
+              }}
+            />
 
-          <div className="action-row">
-            <button type="button" className="primary-button" onClick={() => upsertField(fieldDraft)}>
-              {isCreatingField ? <Plus size={18} /> : <Save size={18} />}
-              {isCreatingField ? 'Create field' : 'Save field'}
-            </button>
-            {selectedField && !isCreatingField && (
-              <button type="button" className="ghost-button danger" onClick={() => archiveField(selectedField)}>
-                <Trash2 size={18} />
-                Archive
-              </button>
+            {!isCreatingField && (
+              renderFieldSelectorList()
             )}
+
             {isCreatingField && (
-              <button type="button" className="ghost-button" onClick={cancelFieldDraft}>
+            <div className="form-grid">
+              <label>
+                Field name
+                <input
+                  value={fieldDraft.name}
+                  required
+                  aria-invalid={Boolean(fieldFormError)}
+                  onChange={(event) => {
+                    setFieldDraft({ ...fieldDraft, name: event.target.value });
+                    if (fieldFormError) setFieldFormError('');
+                  }}
+                />
+              </label>
+              <div className="acre-readout" aria-live="polite">
+                <span>Calculated acres</span>
+                <strong>{formatNumber(getCalculatedFieldAcres(fieldDraft), 2)}</strong>
+                <small>
+                  {fieldDraft.boundary.length >= 3
+                    ? `${fieldDraft.boundary.length} boundary points${fieldDraft.holes?.length ? `, ${fieldDraft.holes.length} exclusions` : ''}`
+                  : 'Boundary needed'}
+                </small>
+              </div>
+              <label>
+                Fertility interval
+                <input type="number" min="1" step="1" value={fieldDraft.fertilizerIntervalDays} onChange={(event) => setFieldDraft({ ...fieldDraft, fertilizerIntervalDays: Number(event.target.value) })} />
+              </label>
+              <label className="wide">
+                Notes
+                <textarea value={fieldDraft.notes} onChange={(event) => setFieldDraft({ ...fieldDraft, notes: event.target.value })} />
+              </label>
+            </div>
+            )}
+            {fieldFormError && <p className="form-error">{fieldFormError}</p>}
+
+            {isCreatingField && (
+            <div className="swatches" aria-label="Field colors">
+              {fieldColors.map((color) => (
+                <button
+                  key={color}
+                  type="button"
+                  className={fieldDraft.color === color ? 'swatch active' : 'swatch'}
+                  style={{ background: color }}
+                  title={color}
+                  onClick={() => setFieldDraft({ ...fieldDraft, color })}
+                />
+              ))}
+            </div>
+            )}
+
+            {isCreatingField && (
+            <div className="action-row">
+              <button type="button" className="primary-button" onClick={() => upsertField(fieldDraft)}>
+                <Plus size={18} />
+                Create field
+              </button>
+              <button type="button" className="ghost-button" onClick={() => {
+                cancelFieldDraft();
+                setIsFieldPanelOpen(false);
+              }}>
                 Cancel
               </button>
+            </div>
             )}
-          </div>
-        </aside>
+          </aside>
+        )}
       </section>
     );
   }
@@ -1168,7 +1343,7 @@ function App() {
   }
 
   function renderRain() {
-    const selectedRainField = activeFields.find((field) => field.id === rainDraft.fieldId) ?? activeFields[0];
+    const selectedRainField = selectedField ?? activeFields.find((field) => field.id === rainDraft.fieldId) ?? activeFields[0];
     const selectedRainLogs = selectedRainField
       ? getFieldRain(selectedRainField.id, data.rainLogs)
       : [];
@@ -1182,84 +1357,193 @@ function App() {
       ? observedWeatherRain(weatherByField[selectedRainField.id])
       : undefined;
     const latestRain = selectedRainLogs[0];
+    const selectedWeather = selectedRainField ? weatherByField[selectedRainField.id] : undefined;
+    const selectedWeatherLoad = selectedRainField ? weatherLoadByField[selectedRainField.id] : undefined;
+    const forecastDays = selectedWeather ? forecastWeatherDays(selectedWeather) : [];
+    const todayForecast = forecastDays[0];
+    const tomorrowForecast = forecastDays[1];
+    const HeroWeatherIcon = todayForecast ? weatherIconForDay(todayForecast) : CloudSun;
+    const selectedWindow = selectedWeather?.windows?.[0];
+    const forecastRainTotal = forecastDays.reduce((sum, day) => sum + day.precipitationInches, 0);
+    const weatherUpdatedLabel = selectedWeather
+      ? `Updated ${formatWeatherUpdated(selectedWeather.updatedAt)}`
+      : selectedWeatherLoad?.status === 'error'
+        ? 'Forecast unavailable'
+        : selectedRainField
+          ? 'Loading forecast'
+          : 'Add a field boundary';
 
     return (
-      <section className="page-grid">
-        <div className="metric-grid">
-          {activeFields.map((field) => {
-            const recentRain = rainTotalSince(data.rainLogs, field.id, 7);
-            const weatherRain = observedWeatherRain(weatherByField[field.id]);
-            return (
-              <MetricCard
-                key={field.id}
-                icon={Droplets}
-                label={field.name}
-                value={`${formatNumber(recentRain, 2)} in`}
-                detail={weatherRain !== undefined ? `${formatNumber(weatherRain, 2)} in modeled` : 'last 7 days'}
-              />
-            );
-          })}
-        </div>
-
-        <div className="two-column">
-          <section className="panel">
-            <PanelHeader icon={CloudRain} title="Log Rain" />
-            <div className="form-grid compact">
-              <FieldSelect fields={activeFields} value={rainDraft.fieldId} onChange={(fieldId) => setRainDraft({ ...rainDraft, fieldId })} />
-              <label>
-                Date
-                <input type="date" value={rainDraft.date} onChange={(event) => setRainDraft({ ...rainDraft, date: event.target.value })} />
-              </label>
-              <label>
-                Rain amount (in)
-                <input type="number" min="0" step="0.01" placeholder="0.00" value={rainDraft.inches} onChange={(event) => setRainDraft({ ...rainDraft, inches: event.target.value })} />
-              </label>
-              <label>
-                Measurement type
-                <select value={rainDraft.source} onChange={(event) => setRainDraft({ ...rainDraft, source: event.target.value as RainLog['source'] })}>
-                  <option value="gauge">Rain gauge</option>
-                  <option value="manual">Manual estimate</option>
-                  <option value="weather">Weather service</option>
-                </select>
-              </label>
-              <label className="wide">
-                Notes
-                <textarea value={rainDraft.notes} onChange={(event) => setRainDraft({ ...rainDraft, notes: event.target.value })} />
-              </label>
+      <section className="weather-page page-grid">
+        <section className="weather-hero-panel">
+          <div className="weather-hero-main">
+            <div className="weather-hero-topline">
+              <span className="weather-field-badge">
+                {selectedRainField && <span className="color-dot" style={{ background: selectedRainField.color }} />}
+                {selectedRainField?.name ?? 'No field selected'}
+              </span>
+              <span className="weather-state-pill">{weatherUpdatedLabel}</span>
             </div>
-            <button type="button" className="primary-button" onClick={saveRain} disabled={!activeFields.length}>
-              <Plus size={18} />
-              Log rain
-            </button>
+            <div className="weather-temp-lockup">
+              <span className="hero-weather-icon">
+                <HeroWeatherIcon size={36} />
+              </span>
+              <div>
+                <strong>{todayForecast ? formatNumber(todayForecast.highF, 0) : '--'}&deg;</strong>
+                <span>
+                  {todayForecast ? (
+                    <>{formatNumber(todayForecast.lowF, 0)}&deg; low</>
+                  ) : selectedRainField ? (
+                    'Waiting on weather'
+                  ) : (
+                    'Create a field first'
+                  )}
+                </span>
+              </div>
+            </div>
+            <p>
+              {todayForecast
+                ? `${formatNumber(todayForecast.precipitationProbability, 0)}% rain chance today with ${formatNumber(todayForecast.windMph, 0)} mph wind.`
+                : selectedWeatherLoad?.status === 'error'
+                  ? weatherErrorMessage(selectedWeatherLoad.message)
+                  : 'Draw a field boundary to unlock field-specific weather and drying windows.'}
+            </p>
+          </div>
+
+          <div className="weather-hero-metrics" aria-label="Weather highlights">
+            <div>
+              <span>Drying score</span>
+              <strong>{selectedWindow ? `${selectedWindow.score}%` : '--'}</strong>
+              <small>{selectedWindow ? selectedWindow.label : 'No scored window'}</small>
+            </div>
+            <div>
+              <span>Next window</span>
+              <strong>{selectedWindow ? shortMonthDay(selectedWindow.startDate) : '--'}</strong>
+              <small>{selectedWindow ? formatWindowRange(selectedWindow) : 'Needs forecast data'}</small>
+            </div>
+            <div>
+              <span>7-day rain</span>
+              <strong>{formatNumber(forecastRainTotal, 2)} in</strong>
+              <small>{forecastDays.length ? 'Forecast total' : 'Forecast pending'}</small>
+            </div>
+            <div>
+              <span>Logged rain</span>
+              <strong>{formatNumber(selectedRain7, 2)} in</strong>
+              <small>Last 7 days</small>
+            </div>
+          </div>
+        </section>
+
+        <section className="panel forecast-panel">
+          <PanelHeader icon={CloudSun} title={selectedRainField ? `${selectedRainField.name} Forecast` : '7-day Forecast'} />
+          {selectedWeather ? (
+            <ForecastStrip days={forecastDays} />
+          ) : selectedWeatherLoad?.status === 'error' && selectedRainField ? (
+            <EmptyState icon={AlertCircle} title={weatherErrorMessage(selectedWeatherLoad.message)} actionLabel="Retry weather" onAction={() => retryFieldWeather(selectedRainField.id)} />
+          ) : selectedRainField ? (
+            <EmptyState icon={CloudSun} title="Weather loading" />
+          ) : (
+            <EmptyState icon={Map} title="Add a field before checking weather" />
+          )}
+        </section>
+
+        <div className="weather-brief-grid">
+          <section className="panel mowing-window-card">
+            <div>
+              <span className="card-kicker">Mowing window</span>
+              <strong>{selectedWindow ? formatWindowRange(selectedWindow) : 'No scored window'}</strong>
+              <small>{selectedWindow ? `${selectedWindow.label} conditions` : 'Draw a boundary to score drying weather.'}</small>
+              {selectedWindow && (
+                <div className="window-detail-strip">
+                  <span>{formatNumber(selectedWindow.threeDayRain, 2)} in rain</span>
+                  <span>{formatNumber(selectedWindow.maxRainChance, 0)}% max chance</span>
+                  <span>{formatNumber(selectedWindow.maxWindMph, 0)} mph wind</span>
+                </div>
+              )}
+            </div>
+            <ProgressRing value={selectedWindow?.score ?? 0} label="Confidence" />
           </section>
 
-          <section className="panel">
-            <PanelHeader icon={Droplets} title={selectedRainField?.name ?? 'Rain Summary'} />
-            {selectedRainField ? (
-              <div className="rain-summary-grid">
-                <div>
-                  <span>7 days</span>
-                  <strong>{formatNumber(selectedRain7, 2)} in</strong>
-                </div>
-                <div>
-                  <span>30 days</span>
-                  <strong>{formatNumber(selectedRain30, 2)} in</strong>
-                </div>
-                <div>
-                  <span>Modeled</span>
-                  <strong>{selectedWeatherRain !== undefined ? `${formatNumber(selectedWeatherRain, 2)} in` : 'No data'}</strong>
-                </div>
-                <div>
-                  <span>Latest</span>
-                  <strong>{latestRain ? `${formatNumber(latestRain.inches, 2)} in` : 'None'}</strong>
-                  <small>{latestRain ? formatDate(latestRain.date) : 'No entries'}</small>
-                </div>
+          <section className="panel rain-trend-card">
+            <PanelHeader icon={Droplets} title="Recent Rain" />
+            <div className="rain-card-summary">
+              <CloudRain size={24} />
+              <strong>{formatNumber(selectedRain7, 2)} in</strong>
+              <span>Last 7 days</span>
+            </div>
+            <RainBars logs={selectedRainLogs.slice(0, 6)} />
+            <div className="rain-summary-grid compact-summary">
+              <div>
+                <span>30 days</span>
+                <strong>{formatNumber(selectedRain30, 2)} in</strong>
               </div>
-            ) : (
-              <EmptyState icon={CloudRain} title="Add a field before logging rain" />
-            )}
+              <div>
+                <span>Modeled</span>
+                <strong>{selectedWeatherRain !== undefined ? `${formatNumber(selectedWeatherRain, 2)} in` : 'No data'}</strong>
+              </div>
+              <div>
+                <span>Latest</span>
+                <strong>{latestRain ? `${formatNumber(latestRain.inches, 2)} in` : 'None'}</strong>
+                <small>{latestRain ? formatDate(latestRain.date) : 'No entries'}</small>
+              </div>
+            </div>
+          </section>
+
+          <section className="panel weather-detail-card">
+            <PanelHeader icon={Cloud} title="Field Conditions" />
+            <div className="condition-list">
+              <WeatherConditionRow
+                icon={CloudRain}
+                label="Today rain"
+                value={todayForecast ? `${formatNumber(todayForecast.precipitationInches, 2)} in` : '--'}
+                detail={todayForecast ? `${formatNumber(todayForecast.precipitationProbability, 0)}% chance` : 'Forecast pending'}
+              />
+              <WeatherConditionRow
+                icon={Cloud}
+                label="Wind"
+                value={todayForecast ? `${formatNumber(todayForecast.windMph, 0)} mph` : '--'}
+                detail="Daily max"
+              />
+              <WeatherConditionRow
+                icon={CloudSun}
+                label="Tomorrow"
+                value={tomorrowForecast ? `${formatNumber(tomorrowForecast.highF, 0)} / ${formatNumber(tomorrowForecast.lowF, 0)} F` : '--'}
+                detail={tomorrowForecast ? `${formatNumber(tomorrowForecast.precipitationProbability, 0)}% rain chance` : 'Forecast pending'}
+              />
+            </div>
           </section>
         </div>
+
+        <section className="panel quick-log-panel">
+          <PanelHeader icon={CloudRain} title="Log Rain" />
+          <div className="form-grid compact">
+            <FieldSelect fields={activeFields} value={rainDraft.fieldId} onChange={(fieldId) => setRainDraft({ ...rainDraft, fieldId })} includeAllOption />
+            <label>
+              Date
+              <input type="date" value={rainDraft.date} onChange={(event) => setRainDraft({ ...rainDraft, date: event.target.value })} />
+            </label>
+            <label>
+              Rain amount (in)
+              <input type="number" min="0" step="0.01" placeholder="0.00" value={rainDraft.inches} onChange={(event) => setRainDraft({ ...rainDraft, inches: event.target.value })} />
+            </label>
+            <label>
+              Measurement type
+              <select value={rainDraft.source} onChange={(event) => setRainDraft({ ...rainDraft, source: event.target.value as RainLog['source'] })}>
+                <option value="gauge">Rain gauge</option>
+                <option value="manual">Manual estimate</option>
+                <option value="weather">Weather service</option>
+              </select>
+            </label>
+            <label className="wide">
+              Notes
+              <textarea value={rainDraft.notes} onChange={(event) => setRainDraft({ ...rainDraft, notes: event.target.value })} />
+            </label>
+          </div>
+          <button type="button" className="primary-button" onClick={saveRain} disabled={!activeFields.length}>
+            <Plus size={18} />
+            {rainDraft.fieldId === ALL_FIELDS_VALUE ? 'Log for all fields' : 'Log rain'}
+          </button>
+        </section>
 
         <section className="panel">
           <PanelHeader icon={Droplets} title="Rain History" />
@@ -1327,7 +1611,7 @@ function App() {
                   <dl className="mini-stats">
                     <div>
                       <dt>Avg yield</dt>
-                      <dd>{formatNumber(stats.averageTonsPerAcre)} tons/ac</dd>
+                      <dd>{formatNumber(stats.averageTonsPerAcre)} avg yield</dd>
                     </div>
                     <div>
                       <dt>Last cut removal</dt>
@@ -1342,6 +1626,46 @@ function App() {
                 </div>
               );
             })}
+          </div>
+        </section>
+
+        <section className="panel">
+          <PanelHeader icon={Scissors} title="Harvest Log" />
+          <div className="form-grid compact">
+            <FieldSelect fields={activeFields} value={harvestDraft.fieldId} onChange={(fieldId) => setHarvestDraft({ ...harvestDraft, fieldId })} />
+            <label>
+              Mow date
+              <input type="date" value={harvestDraft.mowDate} onChange={(event) => setHarvestDraft({ ...harvestDraft, mowDate: event.target.value })} />
+            </label>
+            <label>
+              Bale date
+              <input type="date" value={harvestDraft.baleDate} onChange={(event) => setHarvestDraft({ ...harvestDraft, baleDate: event.target.value })} />
+            </label>
+            <label>
+              Bale count
+              <input type="number" min="0" value={harvestDraft.baleCount} onChange={(event) => setHarvestDraft({ ...harvestDraft, baleCount: event.target.value })} />
+            </label>
+            <label>
+              Avg bale lb
+              <input type="number" min="0" value={harvestDraft.avgBaleWeightLb} onChange={(event) => setHarvestDraft({ ...harvestDraft, avgBaleWeightLb: event.target.value })} />
+            </label>
+            <label>
+              Total tons
+              <input type="number" min="0" step="0.01" value={harvestDraft.totalTons} onChange={(event) => setHarvestDraft({ ...harvestDraft, totalTons: event.target.value })} />
+            </label>
+            <label className="wide">
+              Notes
+              <textarea value={harvestDraft.notes} onChange={(event) => setHarvestDraft({ ...harvestDraft, notes: event.target.value })} />
+            </label>
+          </div>
+          <button type="button" className="primary-button" onClick={saveHarvest} disabled={!activeFields.length}>
+            <Plus size={18} />
+            Log harvest
+          </button>
+          <div className="record-list top-gap">
+            {data.harvests.slice(0, 5).map((harvest) => (
+              <HarvestRecord key={harvest.id} harvest={harvest} fieldName={fieldName(harvest.fieldId)} onDelete={() => removeHarvest(harvest.id)} />
+            ))}
           </div>
         </section>
 
@@ -1392,61 +1716,252 @@ function App() {
     );
   }
 
-  function renderSettings() {
-    return (
-      <section className="page-grid">
-        <section className="panel">
-          <PanelHeader icon={Settings} title="Farm Settings" />
-          <div className="form-grid">
-            <label className="wide">
-              Farm name
-              <input value={settingsDraft.farmName} onChange={(event) => setSettingsDraft({ ...settingsDraft, farmName: event.target.value })} />
-            </label>
-            <label className="wide">
-              Sheet web app URL
-              <input value={settingsDraft.sheetWebAppUrl} onChange={(event) => setSettingsDraft({ ...settingsDraft, sheetWebAppUrl: event.target.value })} />
-            </label>
-            <label className="wide">
-              Sheet API token
-              <input value={settingsDraft.sheetApiToken} onChange={(event) => setSettingsDraft({ ...settingsDraft, sheetApiToken: event.target.value })} />
-            </label>
-          </div>
-          <div className="action-row">
-            <button type="button" className="primary-button" onClick={saveSettings}>
-              <Save size={18} />
-              Save settings
-            </button>
-            <button type="button" className="ghost-button" onClick={() => void syncFromSheet()} disabled={!sheetConfig}>
-              <RefreshCcw size={18} />
-              Sync now
-            </button>
-          </div>
-        </section>
+}
 
-        <section className="panel">
-          <PanelHeader icon={AlertCircle} title="Operations" />
-          <div className="settings-list">
-            <div>
-              <strong>Sheet status</strong>
-              <span>{sheetConfig ? 'Configured' : 'Not configured'}</span>
+function FieldWorkspaceNav({
+  activeScreen,
+  fieldPanelOpen,
+  onNavigate,
+  onSelectFields,
+}: {
+  activeScreen: AppScreen;
+  fieldPanelOpen: boolean;
+  onNavigate: (screen: AppScreen) => void;
+  onSelectFields: () => void;
+}) {
+  return (
+    <nav className="field-workspace-nav" aria-label="Field map navigation">
+      <div className="field-workspace-brand">
+        <Leaf size={22} />
+      </div>
+      <div className="field-workspace-nav-items">
+        {appNavItems.map((item) => {
+          const Icon = item.icon;
+          return (
+            <button
+              type="button"
+              key={item.id}
+              className={activeScreen === item.id ? 'field-workspace-nav-item active' : 'field-workspace-nav-item'}
+              onClick={() => onNavigate(item.id)}
+              aria-current={activeScreen === item.id ? 'page' : undefined}
+              title={item.label}
+            >
+              <Icon size={21} />
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
+        <button
+          type="button"
+          className={fieldPanelOpen ? 'field-workspace-nav-item active tool' : 'field-workspace-nav-item tool'}
+          onClick={onSelectFields}
+          title="Select fields"
+        >
+          <ClipboardList size={21} />
+          <span>Select fields</span>
+        </button>
+      </div>
+    </nav>
+  );
+}
+
+function InsightCard({
+  icon: Icon,
+  title,
+  value,
+  detail,
+  score,
+  sparkline = false,
+}: {
+  icon: LucideIcon;
+  title: string;
+  value: string;
+  detail: string;
+  score?: number;
+  sparkline?: boolean;
+}) {
+  return (
+    <article className="insight-card">
+      <div className="metric-icon">
+        <Icon size={22} />
+      </div>
+      <div>
+        <span>{title}</span>
+        <strong>{value}</strong>
+        <small>{detail}</small>
+      </div>
+      {typeof score === 'number' && <ProgressRing value={score} label="Confidence" />}
+      {sparkline && <MiniSparkline />}
+    </article>
+  );
+}
+
+function AerialFieldPreview({
+  field,
+  acres,
+  yieldValue,
+  onOpen,
+}: {
+  field?: Field;
+  acres: number;
+  yieldValue: number;
+  onOpen: () => void;
+}) {
+  return (
+    <button type="button" className="aerial-preview" onClick={onOpen} aria-label="Open fields map">
+      <span className="preview-boundary" />
+      <span className="preview-action">
+        <Map size={20} />
+      </span>
+      <span className="preview-stat-deck">
+        <span>
+          <strong>{formatNumber(acres, 2)}</strong>
+          <small>Acres</small>
+        </span>
+        <span>
+          <strong>{field?.boundary.length ?? 0}</strong>
+          <small>Boundary points</small>
+        </span>
+        <span>
+          <strong>{formatNumber(yieldValue, 2)}</strong>
+          <small>Avg yield</small>
+        </span>
+      </span>
+      <span className="preview-field-card">
+        <strong>{field?.name ?? 'Fields'}</strong>
+        <small>{field ? `${formatNumber(acres, 2)} acres mapped` : 'Add field boundaries'}</small>
+      </span>
+    </button>
+  );
+}
+
+function ProgressRing({ value, label }: { value: number; label: string }) {
+  const normalized = Math.max(0, Math.min(100, Math.round(value)));
+  return (
+    <div className="progress-ring" style={{ '--progress': `${normalized * 3.6}deg` } as CSSProperties}>
+      <strong>{normalized}%</strong>
+      <span>{label}</span>
+    </div>
+  );
+}
+
+function MiniSparkline() {
+  return (
+    <div className="mini-sparkline" aria-hidden="true">
+      {[18, 24, 22, 31, 29, 42, 38, 51].map((height, index) => (
+        <span key={index} style={{ height }} />
+      ))}
+    </div>
+  );
+}
+
+function ForecastStrip({ days }: { days: WeatherDay[] }) {
+  return (
+    <div className="forecast-strip">
+      {days.map((day) => {
+        const Icon = weatherIconForDay(day);
+        return (
+          <article className="forecast-day" key={day.date}>
+            <span>{weekdayLabel(day.date)}</span>
+            <small>{shortMonthDay(day.date)}</small>
+            <Icon size={24} />
+            <strong>{formatNumber(day.highF, 0)}&deg;</strong>
+            <em>{formatNumber(day.lowF, 0)}&deg;</em>
+            <div className="forecast-meta">
+              <span>
+                <CloudRain size={13} />
+                {formatNumber(day.precipitationProbability, 0)}%
+              </span>
+              <span>
+                <Cloud size={13} />
+                {formatNumber(day.windMph, 0)} mph
+              </span>
             </div>
-            <div>
-              <strong>Weather</strong>
-              <span>Open-Meteo, no API key</span>
-            </div>
-            <div>
-              <strong>Storage</strong>
-              <span>Local browser plus optional Sheet sync</span>
-            </div>
-          </div>
-          <button type="button" className="ghost-button danger" onClick={hardReset}>
-            <Trash2 size={18} />
-            Reset local data
-          </button>
-        </section>
-      </section>
-    );
+          </article>
+        );
+      })}
+    </div>
+  );
+}
+
+function WeatherConditionRow({
+  icon: Icon,
+  label,
+  value,
+  detail,
+}: {
+  icon: LucideIcon;
+  label: string;
+  value: string;
+  detail: string;
+}) {
+  return (
+    <div className="condition-row">
+      <span className="condition-icon">
+        <Icon size={18} />
+      </span>
+      <div>
+        <span>{label}</span>
+        <strong>{value}</strong>
+      </div>
+      <small>{detail}</small>
+    </div>
+  );
+}
+
+function RainBars({ logs }: { logs: RainLog[] }) {
+  const ordered = [...logs].reverse();
+  const max = Math.max(0.1, ...ordered.map((log) => log.inches));
+
+  if (!ordered.length) {
+    return <div className="rain-bars empty"><span>No recent rain entries</span></div>;
   }
+
+  return (
+    <div className="rain-bars" aria-label="Recent rain amounts">
+      {ordered.map((log) => (
+        <div key={log.id}>
+          <span>{formatNumber(log.inches, 2)}</span>
+          <i style={{ height: `${Math.max(8, (log.inches / max) * 68)}px` }} />
+          <small>{shortMonthDay(log.date)}</small>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function formatWindowRange(window: MowWindow) {
+  return `${shortMonthDay(window.startDate)} - ${shortMonthDay(addDaysISO(window.startDate, 2))}`;
+}
+
+function formatWeatherUpdated(value: string) {
+  return new Intl.DateTimeFormat(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(new Date(value));
+}
+
+function addDaysISO(value: string, days: number) {
+  const date = new Date(`${value}T00:00:00`);
+  date.setDate(date.getDate() + days);
+  return date.toISOString().slice(0, 10);
+}
+
+function shortMonthDay(value: string) {
+  return new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' }).format(new Date(`${value}T00:00:00`));
+}
+
+function weekdayLabel(value: string) {
+  return new Intl.DateTimeFormat(undefined, { weekday: 'short' }).format(new Date(`${value}T00:00:00`)).toUpperCase();
+}
+
+function weatherIconForDay(day: WeatherDay) {
+  if (day.precipitationInches >= 0.15 || day.precipitationProbability >= 55) return CloudRain;
+  if (day.precipitationProbability >= 25) return CloudSun;
+  if (day.windMph >= 20) return Cloud;
+  return CloudSun;
 }
 
 function observedWeatherRain(weather?: FieldWeather) {
@@ -1517,16 +2032,6 @@ function WeatherDayRow({ day, mode }: { day: WeatherDay; mode: 'past' | 'forecas
         <strong>{formatNumber(day.precipitationInches, 2)} in</strong>
         <span>{mode === 'forecast' ? `${formatNumber(day.precipitationProbability, 0)}% rain` : `${formatNumber(day.windMph, 0)} mph wind`}</span>
       </div>
-    </div>
-  );
-}
-
-function SyncBadge({ status, message }: { status: SyncStatus; message: string }) {
-  const Icon = status === 'online' || status === 'syncing' ? Wifi : status === 'error' ? AlertCircle : WifiOff;
-  return (
-    <div className={`sync-badge ${status}`}>
-      <Icon size={17} />
-      <span>{message}</span>
     </div>
   );
 }

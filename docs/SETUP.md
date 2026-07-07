@@ -51,6 +51,7 @@ For local development, copy `.env.example` to `.env`:
 ```bash
 VITE_SHEET_WEB_APP_URL=https://script.google.com/macros/s/YOUR_DEPLOYMENT_ID/exec
 VITE_SHEET_API_TOKEN=your-api-token
+VITE_MAPBOX_ACCESS_TOKEN=your-mapbox-public-token
 VITE_BASE_PATH=/
 ```
 
@@ -64,8 +65,9 @@ You can also paste the Web App URL and token directly into the app's Settings sc
 2. In the repository, open `Settings > Pages`.
 3. Set `Build and deployment > Source` to `GitHub Actions`.
 4. Add repository variable `VITE_SHEET_WEB_APP_URL` with the Apps Script Web App URL.
-5. Add repository secret `VITE_SHEET_API_TOKEN` with the script property token.
-6. Run the `Deploy to GitHub Pages` workflow from the Actions tab, or push to `main`.
+5. Add repository variable `VITE_MAPBOX_ACCESS_TOKEN` with your Mapbox public token.
+6. Add repository secret `VITE_SHEET_API_TOKEN` with the script property token.
+7. Run the `Deploy to GitHub Pages` workflow from the Actions tab, or push to `main`.
 
 The workflow automatically sets the correct Vite base path for either a project page like `user.github.io/repo/` or a root page like `user.github.io`.
 
@@ -96,7 +98,7 @@ In the website:
 ## 7. Operating Notes
 
 - Draw each field boundary so the weather planner can use the center of that property area for field-specific forecasts.
-- The map search uses OpenStreetMap Nominatim. It is intentionally button-triggered instead of autocomplete so it stays within the public service policy.
+- The map uses Mapbox satellite streets tiles and Mapbox forward geocoding for button-triggered place search.
 - Draw field boundaries with the pencil map tool. Drawing a closed loop inside an existing field creates an exclusion, such as a pond, building lot, or wooded patch, and subtracts it from calculated acres.
 - Rain totals combine manual gauge logs in the app with modeled Open-Meteo rainfall where a field has coordinates.
 - Fertilizer cues are timing and nutrient-removal estimates. Use soil tests, extension guidance, and label rates before spreading.
@@ -109,4 +111,5 @@ In the website:
 - GitHub Pages custom workflows: https://docs.github.com/en/pages/getting-started-with-github-pages/using-custom-workflows-with-github-pages
 - Vite static deployment: https://vite.dev/guide/static-deploy
 - Open-Meteo Forecast API: https://open-meteo.com/en/docs
-- OpenStreetMap Nominatim usage policy: https://operations.osmfoundation.org/policies/nominatim/
+- Mapbox GL JS: https://docs.mapbox.com/mapbox-gl-js/guides/
+- Mapbox Geocoding API: https://docs.mapbox.com/api/search/geocoding/

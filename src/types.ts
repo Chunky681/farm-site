@@ -7,13 +7,11 @@ export type Field = {
   id: string;
   name: string;
   acres: number;
-  forageType: string;
   color: string;
   latitude?: number;
   longitude?: number;
   boundary: LatLngPoint[];
   holes?: LatLngPoint[][];
-  targetYieldTonsPerAcre: number;
   fertilizerIntervalDays: number;
   active: boolean;
   notes: string;
