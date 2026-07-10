@@ -27,6 +27,7 @@ The setup function creates these tabs:
 - `Harvests`
 - `Rain`
 - `Fertilizer`
+- `Tasks`
 - `Settings`
 
 It also creates an `API_TOKEN` script property. You can find it in Apps Script under `Project Settings > Script properties`, or in the execution log after `setupHayfieldSheet()` runs.
@@ -92,7 +93,7 @@ In the website:
 1. Open Settings and verify the Sheet status is configured.
 2. Add or save a field.
 3. Confirm a row appears in the `Fields` tab.
-4. Log a harvest, rain entry, and fertilizer entry.
+4. Log a harvest, rain entry, fertilizer entry, and task.
 5. Confirm each row lands in the matching Sheet tab.
 
 ## 7. Operating Notes

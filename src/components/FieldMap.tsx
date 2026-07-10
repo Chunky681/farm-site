@@ -12,8 +12,20 @@ import type { Field, LatLngPoint } from '../types';
 type FieldMapProps = {
   fields: Field[];
   selectedFieldId?: string;
+  fitAll?: boolean;
+  initialViewport?: FieldMapViewport;
+  guidedDrawing?: boolean;
+  editable?: boolean;
   onSelectField: (fieldId: string) => void;
   onBoundaryChange: (fieldId: string, boundary: LatLngPoint[], holes?: LatLngPoint[][]) => void;
+  onViewportChange?: (viewport: FieldMapViewport) => void;
+};
+
+export type FieldMapViewport = {
+  center: LatLngPoint;
+  zoom: number;
+  bearing: number;
+  pitch: number;
 };
 
 type EditMode = 'pan' | 'draw';
@@ -84,9 +96,19 @@ type SelectedPoint =
 export function FieldMap({
   fields,
   selectedFieldId,
+  fitAll = false,
+  initialViewport,
+  guidedDrawing = false,
+  editable = true,
   onSelectField,
   onBoundaryChange,
+  onViewportChange,
 }: FieldMapProps) {
+  const selectedField = fields.find((field) => field.id === selectedFieldId);
+  const initialSelectedPoint = selectedField ? getFieldWeatherPoint(selectedField) : undefined;
+  const allFieldsViewKey = fitAll ? getAllFieldsViewKey(fields) : undefined;
+  const initialAllBounds = fitAll ? getBoundsForFields(fields) : undefined;
+  const initialViewKey = fitAll ? allFieldsViewKey : selectedFieldId;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<mapboxgl.Map | null>(null);
   const markersRef = useRef<mapboxgl.Marker[]>([]);
@@ -94,21 +116,23 @@ export function FieldMap({
   const activeTraceRef = useRef<ActiveTrace | null>(null);
   const activeVertexDragRef = useRef<ActiveVertexDrag | null>(null);
   const suppressVertexClickRef = useRef(false);
-  const hasFitRef = useRef(false);
-  const lastCenteredFieldIdRef = useRef<string | undefined>();
+  const lastCenteredFieldIdRef = useRef<string | undefined>(
+    initialViewport || initialSelectedPoint || initialAllBounds ? initialViewKey : undefined,
+  );
   const lastGeocodeAtRef = useRef(0);
+  const wasGuidedDrawingRef = useRef(false);
   const [mapReadyKey, setMapReadyKey] = useState(0);
   const [editMode, setEditMode] = useState<EditMode>('pan');
   const [isTracing, setIsTracing] = useState(false);
   const [selectedPoint, setSelectedPoint] = useState<SelectedPoint | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchStatus, setSearchStatus] = useState('');
-  const [hiddenSelectedFieldId, setHiddenSelectedFieldId] = useState<string | undefined>();
-  const selectedField = fields.find((field) => field.id === selectedFieldId);
+  const activeEditMode: EditMode = editable ? editMode : 'pan';
   const latestRef = useRef({
     fields,
     selectedFieldId,
-    editMode,
+    editMode: activeEditMode,
+    editable,
     onBoundaryChange,
     onSelectField,
   });
@@ -116,19 +140,46 @@ export function FieldMap({
   latestRef.current = {
     fields,
     selectedFieldId,
-    editMode,
+    editMode: activeEditMode,
+    editable,
     onBoundaryChange,
     onSelectField,
   };
 
   const center = useMemo<LatLngPoint>(() => {
-    const centered = fields.map(getFieldWeatherPoint).find(Boolean);
+    const centered = (selectedField && getFieldWeatherPoint(selectedField))
+      ?? fields.map(getFieldWeatherPoint).find(Boolean);
     return centered ?? DEFAULT_CENTER;
-  }, [fields]);
+  }, [fields, selectedField]);
 
   useEffect(() => {
     setSelectedPoint(null);
   }, [selectedFieldId]);
+
+  useEffect(() => {
+    const wasGuidedDrawing = wasGuidedDrawingRef.current;
+    wasGuidedDrawingRef.current = guidedDrawing;
+
+    if (!editable) {
+      setEditMode('pan');
+      setSelectedPoint(null);
+
+      const map = mapRef.current;
+      if (map && activeTraceRef.current) {
+        finishTrace(map.getCanvasContainer());
+      }
+      if (activeVertexDragRef.current) {
+        finishVertexDrag();
+      }
+      return;
+    }
+
+    if (guidedDrawing) {
+      setEditMode('draw');
+    } else if (wasGuidedDrawing) {
+      setEditMode('pan');
+    }
+  }, [editable, guidedDrawing]);
 
   useEffect(() => {
     if (editMode === 'pan') {
@@ -138,29 +189,36 @@ export function FieldMap({
 
   useLayoutEffect(() => {
     const map = mapRef.current;
-    if (!map || !selectedField || lastCenteredFieldIdRef.current === selectedField.id) return;
+    const viewKey = fitAll ? allFieldsViewKey : selectedField?.id;
+    if (!map || !viewKey || lastCenteredFieldIdRef.current === viewKey) return;
     if (activeTraceRef.current || activeVertexDragRef.current) return;
+
+    if (fitAll) {
+      const bounds = getBoundsForFields(fields);
+      lastCenteredFieldIdRef.current = viewKey;
+      if (bounds) {
+        fitMapBounds(map, bounds, 15, 86);
+      }
+      return;
+    }
+
+    if (!selectedField) return;
 
     const weatherPoint = getFieldWeatherPoint(selectedField);
     if (!weatherPoint) return;
 
-    setHiddenSelectedFieldId(selectedField.id);
     lastCenteredFieldIdRef.current = selectedField.id;
 
     if (selectedField.boundary.length >= 3) {
       const bounds = getBoundsForPoints(selectedField.boundary);
       if (bounds) {
-        const revealSelectedField = () => setHiddenSelectedFieldId(undefined);
-        map.once('moveend', revealSelectedField);
-        window.setTimeout(revealSelectedField, 80);
         fitMapBounds(map, bounds, 17, 84);
         return;
       }
     }
 
     jumpToPoint(map, weatherPoint, Math.max(map.getZoom(), 15));
-    setHiddenSelectedFieldId(undefined);
-  }, [selectedField]);
+  }, [allFieldsViewKey, fields, fitAll, mapReadyKey, selectedField]);
 
   useEffect(() => {
     if (
@@ -191,12 +249,29 @@ export function FieldMap({
 
     mapboxgl.accessToken = MAPBOX_ACCESS_TOKEN;
 
+    const initialBounds = !initialViewport
+      ? fitAll
+        ? initialAllBounds
+        : selectedField && selectedField.boundary.length >= 3
+          ? getBoundsForPoints(selectedField.boundary)
+          : undefined
+      : undefined;
+
     const map = new mapboxgl.Map({
       accessToken: MAPBOX_ACCESS_TOKEN,
       container: containerRef.current,
       style: 'mapbox://styles/mapbox/satellite-streets-v12',
-      center: toLngLat(center),
-      zoom: fields.length ? 13 : 4,
+      ...(initialBounds
+        ? {
+            bounds: initialBounds,
+            fitBoundsOptions: { maxZoom: fitAll ? 15 : 17, padding: fitAll ? 86 : 84, duration: 0 },
+          }
+        : {
+            center: toLngLat(initialViewport?.center ?? center),
+            zoom: initialViewport?.zoom ?? (initialSelectedPoint ? 15 : fields.length ? 13 : 4),
+            bearing: initialViewport?.bearing ?? 0,
+            pitch: initialViewport?.pitch ?? 0,
+          }),
       attributionControl: true,
     });
 
@@ -216,6 +291,7 @@ export function FieldMap({
       className: 'field-map-popup',
     });
     popupRef.current = popup;
+    let disposed = false;
 
     const container = map.getCanvasContainer();
     container.addEventListener('pointerdown', handlePointerDown);
@@ -253,7 +329,7 @@ export function FieldMap({
 
       const latest = latestRef.current;
       const field = latest.fields.find((item) => item.id === latest.selectedFieldId);
-      if (!field || latest.editMode !== 'draw') return;
+      if (!field || !latest.editable || latest.editMode !== 'draw') return;
 
       event.preventDefault();
       event.stopPropagation();
@@ -313,6 +389,8 @@ export function FieldMap({
         }
 
         if (field) {
+          if (!latest.editable) return;
+
           const generated = trace.moved
             ? simplifyTrace(trace.points).map((point) => point.latLng)
             : [trace.points[0].latLng];
@@ -359,20 +437,44 @@ export function FieldMap({
       finishTrace(container);
     }
 
-    map.on('load', () => {
-      ensureMapLayers(map);
-      map.on('click', FIELD_FILL_LAYER_ID, handleLayerClick);
-      map.on('click', HOLE_FILL_LAYER_ID, handleLayerClick);
-      map.on('mousemove', FIELD_FILL_LAYER_ID, showFieldPopup);
-      map.on('mouseleave', FIELD_FILL_LAYER_ID, hideFieldPopup);
-      map.on('mousemove', HOLE_FILL_LAYER_ID, showFieldPopup);
-      map.on('mouseleave', HOLE_FILL_LAYER_ID, hideFieldPopup);
-      setMapReadyKey((key) => key + 1);
-    });
+    function handleMapLoad() {
+      if (disposed) return;
+      try {
+        ensureMapLayers(map);
+        map.on('click', FIELD_FILL_LAYER_ID, handleLayerClick);
+        map.on('click', HOLE_FILL_LAYER_ID, handleLayerClick);
+        map.on('mousemove', FIELD_FILL_LAYER_ID, showFieldPopup);
+        map.on('mouseleave', FIELD_FILL_LAYER_ID, hideFieldPopup);
+        map.on('mousemove', HOLE_FILL_LAYER_ID, showFieldPopup);
+        map.on('mouseleave', HOLE_FILL_LAYER_ID, hideFieldPopup);
+        reportViewport();
+        setMapReadyKey((key) => key + 1);
+      } catch (error) {
+        console.error('Could not prepare field map layers', error);
+        setSearchStatus('Could not prepare the map');
+      }
+    }
+
+    function reportViewport() {
+      if (!onViewportChange) return;
+      const mapCenter = map.getCenter();
+      onViewportChange({
+        center: { lat: mapCenter.lat, lng: mapCenter.lng },
+        zoom: map.getZoom(),
+        bearing: map.getBearing(),
+        pitch: map.getPitch(),
+      });
+    }
+
+    map.on('load', handleMapLoad);
+    map.on('move', reportViewport);
 
     mapRef.current = map;
 
     return () => {
+      disposed = true;
+      map.off('load', handleMapLoad);
+      map.off('move', reportViewport);
       container.removeEventListener('pointerdown', handlePointerDown);
       container.removeEventListener('pointermove', handlePointerMove);
       container.removeEventListener('pointerup', handlePointerUp);
@@ -388,21 +490,23 @@ export function FieldMap({
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReadyKey) return;
-
-    map.stop();
-    ensureMapLayers(map);
-    clearMarkers();
-    const fieldFeatures: Feature[] = [];
-    const incompleteFeatures: Feature[] = [];
-    const holeFeatures: Feature[] = [];
-    const allBoundaryPoints: LatLngPoint[] = [];
+    if (!map.isStyleLoaded()) {
+      const retryWhenStyleLoads = () => setMapReadyKey((key) => key + 1);
+      map.once('style.load', retryWhenStyleLoads);
+      return () => {
+        map.off('style.load', retryWhenStyleLoads);
+      };
+    }
 
     try {
+      map.stop();
+      ensureMapLayers(map);
+      clearMarkers();
+      const fieldFeatures: Feature[] = [];
+      const incompleteFeatures: Feature[] = [];
+      const holeFeatures: Feature[] = [];
       fields.forEach((field) => {
         const isSelected = field.id === selectedFieldId;
-        if (isSelected && hiddenSelectedFieldId === field.id) {
-          return;
-        }
 
         const properties = {
           id: field.id,
@@ -448,13 +552,28 @@ export function FieldMap({
           });
         }
 
-        allBoundaryPoints.push(...field.boundary);
+        if (!editable && field.boundary.length < 3) {
+          const point = getFieldWeatherPoint(field);
+          if (point) {
+            markersRef.current.push(
+              addFieldLocationMarker(
+                map,
+                field,
+                point,
+                isSelected,
+                (fieldId) => latestRef.current.onSelectField(fieldId),
+              ),
+            );
+          }
+        }
 
-        if (editMode === 'draw') {
+        if (editable && editMode === 'draw') {
           if (isSelected) {
             addEditableBoundaryHandles(map, field);
           } else {
-            markersRef.current.push(...addReadOnlyBoundaryDots(map, field, onSelectField));
+            markersRef.current.push(
+              ...addReadOnlyBoundaryDots(map, field, (fieldId) => latestRef.current.onSelectField(fieldId)),
+            );
           }
         }
       });
@@ -462,24 +581,15 @@ export function FieldMap({
       setGeoJsonSource(map, FIELD_SOURCE_ID, featureCollection(fieldFeatures));
       setGeoJsonSource(map, INCOMPLETE_SOURCE_ID, featureCollection(incompleteFeatures));
       setGeoJsonSource(map, HOLE_SOURCE_ID, featureCollection(holeFeatures));
-
-      if (!hasFitRef.current) {
-        const bounds = getBoundsForPoints(allBoundaryPoints);
-        if (bounds) {
-          fitMapBounds(map, bounds, 15, 86);
-        }
-        hasFitRef.current = true;
-      }
     } catch (error) {
       console.error('Could not draw field map layers', error);
       setSearchStatus('Could not draw this boundary');
     }
   }, [
     editMode,
+    editable,
     fields,
-    hiddenSelectedFieldId,
     mapReadyKey,
-    onSelectField,
     selectedFieldId,
     selectedPoint,
   ]);
@@ -564,6 +674,10 @@ export function FieldMap({
 
       vertex.on('dragend', () => {
         const drag = activeVertexDragRef.current;
+        if (!latestRef.current.editable) {
+          finishVertexDrag();
+          return;
+        }
         if (
           !drag ||
           drag.fieldId !== field.id ||
@@ -609,13 +723,13 @@ export function FieldMap({
   }
 
   function undoBoundaryPoint() {
-    if (!selectedField) return;
+    if (!editable || !selectedField) return;
     onBoundaryChange(selectedField.id, selectedField.boundary.slice(0, -1), selectedField.holes ?? []);
     setSelectedPoint(null);
   }
 
   function removeSelectedVertex() {
-    if (!selectedField || selectedPoint === null) return;
+    if (!editable || !selectedField || selectedPoint === null) return;
     if (selectedPoint.ring === 'outer') {
       onBoundaryChange(
         selectedField.id,
@@ -636,7 +750,8 @@ export function FieldMap({
   }
 
   function clearBoundary() {
-    if (!selectedField) return;
+    if (!editable || !selectedField) return;
+    if (!window.confirm('Clear the entire field outline?')) return;
     onBoundaryChange(selectedField.id, [], []);
     setSelectedPoint(null);
   }
@@ -683,6 +798,14 @@ export function FieldMap({
   function recenter() {
     const map = mapRef.current;
     if (!map) return;
+
+    if (fitAll) {
+      const bounds = getBoundsForFields(fields);
+      if (bounds) {
+        fitMapBounds(map, bounds, 15, 86);
+        return;
+      }
+    }
 
     if (selectedField?.boundary.length) {
       const bounds = getBoundsForPoints(selectedField.boundary);
@@ -761,65 +884,86 @@ export function FieldMap({
   const selectedAcres = selectedField ? getCalculatedFieldAcres(selectedField) : 0;
 
   return (
-    <div className={`field-map-shell ${editMode === 'draw' ? 'draw-mode' : 'pan-mode'} ${isTracing ? 'tracing' : ''}`}>
+    <div className={`field-map-shell ${activeEditMode === 'draw' ? 'draw-mode' : 'pan-mode'} ${isTracing ? 'tracing' : ''}`}>
       <div ref={containerRef} className="field-map" />
-      <form className="map-search" onSubmit={searchLocation}>
-        <Search size={17} />
+      <form className="map-search" role="search" aria-label="Search map location" onSubmit={searchLocation}>
+        <Search size={17} aria-hidden="true" />
         <input
           value={searchQuery}
           onChange={(event) => setSearchQuery(event.target.value)}
           placeholder="Search address or place"
           aria-label="Search address or place"
         />
-        <button type="submit">Go</button>
-        {searchStatus && <span>{searchStatus}</span>}
+        <button type="submit" aria-label="Search map for this location">Go</button>
+        {searchStatus && (
+          <span role="status" aria-live="polite" aria-atomic="true">
+            {searchStatus}
+          </span>
+        )}
       </form>
-      <div className="map-toolbar" aria-label="Map tools">
+      <div className="map-toolbar" role="toolbar" aria-label="Map tools">
         <button
-          className={editMode === 'pan' ? 'icon-button active' : 'icon-button'}
+          className={activeEditMode === 'pan' ? 'icon-button active' : 'icon-button'}
           title="Pan map"
+          aria-label="Pan map"
+          aria-pressed={activeEditMode === 'pan'}
           type="button"
           onClick={() => setEditMode('pan')}
         >
-          <Hand size={18} />
+          <Hand size={18} aria-hidden="true" />
         </button>
-        <button
-          className={editMode === 'draw' ? 'icon-button active' : 'icon-button'}
-          title="Draw boundary"
-          type="button"
-          onClick={() => setEditMode('draw')}
-        >
-          <PencilLine size={18} />
-        </button>
+        {editable && (
+          <>
+            <button
+              className={activeEditMode === 'draw' ? 'icon-button active' : 'icon-button'}
+              title="Draw boundary"
+              aria-label="Draw boundary"
+              aria-pressed={activeEditMode === 'draw'}
+              type="button"
+              onClick={() => setEditMode('draw')}
+            >
+              <PencilLine size={18} aria-hidden="true" />
+            </button>
+            <button
+              className="icon-button"
+              title="Undo last point"
+              aria-label="Undo last boundary point"
+              type="button"
+              onClick={undoBoundaryPoint}
+              disabled={!selectedField?.boundary.length}
+            >
+              <Undo2 size={18} aria-hidden="true" />
+            </button>
+            <button
+              className="icon-button"
+              title="Delete selected point"
+              aria-label="Delete selected boundary point"
+              type="button"
+              onClick={removeSelectedVertex}
+              disabled={selectedPoint === null}
+            >
+              <Trash2 size={18} aria-hidden="true" />
+            </button>
+            <button
+              className="icon-button"
+              title="Clear boundary"
+              aria-label="Clear field boundary"
+              type="button"
+              onClick={clearBoundary}
+              disabled={!selectedField?.boundary.length}
+            >
+              <Trash2 size={18} aria-hidden="true" />
+            </button>
+          </>
+        )}
         <button
           className="icon-button"
-          title="Undo last point"
+          title="Recenter map"
+          aria-label="Recenter map"
           type="button"
-          onClick={undoBoundaryPoint}
-          disabled={!selectedField?.boundary.length}
+          onClick={recenter}
         >
-          <Undo2 size={18} />
-        </button>
-        <button
-          className="icon-button"
-          title="Delete selected point"
-          type="button"
-          onClick={removeSelectedVertex}
-          disabled={selectedPoint === null}
-        >
-          <Trash2 size={18} />
-        </button>
-        <button
-          className="icon-button"
-          title="Clear boundary"
-          type="button"
-          onClick={clearBoundary}
-          disabled={!selectedField?.boundary.length}
-        >
-          <Trash2 size={18} />
-        </button>
-        <button className="icon-button" title="Recenter map" type="button" onClick={recenter}>
-          <RotateCcw size={18} />
+          <RotateCcw size={18} aria-hidden="true" />
         </button>
       </div>
 
@@ -858,6 +1002,37 @@ function addReadOnlyBoundaryDots(
       .addTo(map);
     return marker;
   });
+}
+
+function addFieldLocationMarker(
+  map: mapboxgl.Map,
+  field: Field,
+  point: LatLngPoint,
+  selected: boolean,
+  onSelectField: (fieldId: string) => void,
+) {
+  const element = document.createElement('button');
+  element.type = 'button';
+  element.className = selected ? 'field-location-marker selected' : 'field-location-marker';
+  element.style.setProperty('--field-color', field.color);
+  element.setAttribute('aria-label', `Select ${field.name}`);
+
+  const dot = document.createElement('span');
+  dot.className = 'field-location-marker-dot';
+  dot.setAttribute('aria-hidden', 'true');
+
+  const label = document.createElement('span');
+  label.textContent = field.name;
+  element.append(dot, label);
+  element.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    onSelectField(field.id);
+  });
+
+  return new mapboxgl.Marker({ element, anchor: 'bottom' })
+    .setLngLat(toLngLat(point))
+    .addTo(map);
 }
 
 function getTracePoint(map: mapboxgl.Map, event: PointerEvent): TracePoint {
@@ -1231,6 +1406,27 @@ function getBoundsForPoints(points: LatLngPoint[]) {
   const bounds = new mapboxgl.LngLatBounds();
   points.forEach((point) => bounds.extend(toLngLat(point)));
   return bounds.isEmpty() ? undefined : bounds;
+}
+
+function getBoundsForFields(fields: Field[]) {
+  const points = fields.flatMap((field) => {
+    if (field.boundary.length) return field.boundary;
+    const point = getFieldWeatherPoint(field);
+    return point ? [point] : [];
+  });
+  return getBoundsForPoints(points);
+}
+
+function getAllFieldsViewKey(fields: Field[]) {
+  return `all:${fields.map((field) => {
+    const points = field.boundary.length
+      ? field.boundary
+      : (() => {
+          const point = getFieldWeatherPoint(field);
+          return point ? [point] : [];
+        })();
+    return `${field.id}:${points.map((point) => `${point.lat.toFixed(6)},${point.lng.toFixed(6)}`).join(';')}`;
+  }).join('|')}`;
 }
 
 function fitMapBounds(

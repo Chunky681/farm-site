@@ -3,8 +3,8 @@
   "short_name": "Hay Log",
   "start_url": ".",
   "display": "standalone",
-  "background_color": "#f6f1e8",
-  "theme_color": "#314f3f",
+  "background_color": "#f5f6f1",
+  "theme_color": "#163d2c",
   "icons": [
     {
       "src": "./icons/icon.svg",

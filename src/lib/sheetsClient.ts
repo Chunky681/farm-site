@@ -1,5 +1,6 @@
 import type {
   FarmData,
+  FarmTask,
   FertilizerLog,
   Field,
   Harvest,
@@ -20,7 +21,7 @@ export function getSheetConfig(settings: FarmData['settings']): SheetConfig | nu
   return { url, token };
 }
 
-export async function fetchRemoteFarmData(config: SheetConfig) {
+export async function fetchRemoteFarmData(config: SheetConfig): Promise<Omit<FarmData, 'settings'>> {
   const url = new URL(config.url);
   url.searchParams.set('action', 'sync');
   url.searchParams.set('token', config.token);
@@ -39,7 +40,7 @@ export async function fetchRemoteFarmData(config: SheetConfig) {
 export async function upsertRemoteRecord(
   config: SheetConfig,
   sheet: SheetName,
-  record: Field | Harvest | RainLog | FertilizerLog,
+  record: Field | Harvest | RainLog | FertilizerLog | FarmTask,
 ) {
   return postSheetAction(config, {
     action: 'upsert',
@@ -103,12 +104,13 @@ function decodeRemoteData(remote: RemoteSheetData): Omit<FarmData, 'settings'> {
     harvests: (remote.Harvests ?? []).map(fromHarvestRow),
     rainLogs: (remote.Rain ?? []).map(fromRainRow),
     fertilizerLogs: (remote.Fertilizer ?? []).map(fromFertilizerRow),
+    tasks: (remote.Tasks ?? []).map(fromTaskRow),
   };
 }
 
 function toSheetRecord(
   sheet: SheetName,
-  record: Field | Harvest | RainLog | FertilizerLog,
+  record: Field | Harvest | RainLog | FertilizerLog | FarmTask,
 ): Record<string, unknown> {
   if (sheet === 'Fields') {
     const field = record as Field;
@@ -132,7 +134,12 @@ function toSheetRecord(
     return record as RainLog;
   }
 
-  return record as FertilizerLog;
+  if (sheet === 'Fertilizer') {
+    return record as FertilizerLog;
+  }
+
+  const task = record as FarmTask;
+  return { ...task, dueDate: task.dueDate ?? '' };
 }
 
 function fromFieldRow(row: Record<string, unknown>): Field {
@@ -193,6 +200,17 @@ function fromFertilizerRow(row: Record<string, unknown>): FertilizerLog {
     rate: text(row.rate),
     cost: num(row.cost),
     notes: text(row.notes),
+    createdAt: text(row.createdAt),
+    updatedAt: text(row.updatedAt),
+  };
+}
+
+function fromTaskRow(row: Record<string, unknown>): FarmTask {
+  return {
+    id: text(row.id),
+    name: text(row.name),
+    description: text(row.description),
+    dueDate: text(row.dueDate) || undefined,
     createdAt: text(row.createdAt),
     updatedAt: text(row.updatedAt),
   };
