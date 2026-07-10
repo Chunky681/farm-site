@@ -65,9 +65,7 @@ You can also paste the Web App URL and token directly into the app's Settings sc
 1. Push this project to a GitHub repository.
 2. In the repository, open `Settings > Pages`.
 3. Set `Build and deployment > Source` to `GitHub Actions`.
-4. Open `Settings > Secrets and variables > Actions`, select the `Secrets` tab, and add these repository secrets:
-   - `VITE_SHEET_WEB_APP_URL`: the deployed Apps Script Web App `/exec` URL.
-   - `VITE_SHEET_API_TOKEN`: the value stored in the Apps Script property named `API_TOKEN`.
+4. Open `Settings > Secrets and variables > Actions`, select the `Secrets` tab, and add one repository secret:
    - `VITE_MAPBOX_ACCESS_TOKEN`: a Mapbox public access token beginning with `pk.`.
 5. Do not add `VITE_BASE_PATH`; the workflow calculates it from the repository name.
 6. Open `Settings > Pages` and confirm the source is still set to `GitHub Actions`.
@@ -75,10 +73,13 @@ You can also paste the Web App URL and token directly into the app's Settings sc
 
 The workflow automatically sets the correct Vite base path for either a project page like `user.github.io/repo/` or a root page like `user.github.io`.
 It stops before building and names any required deployment secret that is missing.
+Open-Meteo supplies the weather forecast directly from the browser and does not require an API key. The Google Sheet URL and token are optional and are not included in the Pages build while Sheet sync is unused.
 
-GitHub Secrets protect these values in the repository and workflow logs, but every `VITE_` value is compiled into the static site and can be inspected in a visitor's browser. Use only a Mapbox public token here, restrict that token to your GitHub Pages URL in Mapbox, and treat the Sheet API token as an application access key rather than a private server credential. A private credential requires a backend or serverless proxy; GitHub Pages cannot keep runtime secrets.
+GitHub Secrets protect values in the repository and workflow logs, but every `VITE_` value is compiled into the static site and can be inspected in a visitor's browser. Use only a Mapbox public token here and restrict it to your GitHub Pages URL in Mapbox. A private credential requires a backend or serverless proxy; GitHub Pages cannot keep runtime secrets.
 
-## 6. Smoke Test
+## 6. Optional Google Sheet Smoke Test
+
+Skip this section when Google Sheet sync is not in use.
 
 Open this in the browser, replacing the URL:
 
