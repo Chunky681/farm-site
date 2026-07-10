@@ -1,5 +1,6 @@
 import { type FormEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import L from 'leaflet';
+import mapboxgl, { type GeoJSONSource } from 'mapbox-gl';
+import type { Feature, FeatureCollection } from 'geojson';
 import { Hand, PencilLine, RotateCcw, Search, Trash2, Undo2 } from 'lucide-react';
 import {
   formatNumber,
@@ -11,22 +12,50 @@ import type { Field, LatLngPoint } from '../types';
 type FieldMapProps = {
   fields: Field[];
   selectedFieldId?: string;
+  fitAll?: boolean;
+  initialViewport?: FieldMapViewport;
+  guidedDrawing?: boolean;
+  editable?: boolean;
   onSelectField: (fieldId: string) => void;
   onBoundaryChange: (fieldId: string, boundary: LatLngPoint[], holes?: LatLngPoint[][]) => void;
+  onViewportChange?: (viewport: FieldMapViewport) => void;
+};
+
+export type FieldMapViewport = {
+  center: LatLngPoint;
+  zoom: number;
+  bearing: number;
+  pitch: number;
 };
 
 type EditMode = 'pan' | 'draw';
 
-const DEFAULT_CENTER: [number, number] = [39.8283, -98.5795];
+const MAPBOX_ACCESS_TOKEN = import.meta.env.VITE_MAPBOX_ACCESS_TOKEN as string | undefined;
+const DEFAULT_CENTER: LatLngPoint = { lat: 39.8283, lng: -98.5795 };
 const TRACE_SAMPLE_DISTANCE_PX = 18;
 const TRACE_SIMPLIFY_TOLERANCE_PX = 9;
 const TRACE_MAX_NODES = 34;
 const TRACE_HOLE_CLOSE_DISTANCE_PX = 72;
 const MIN_GEOCODE_INTERVAL_MS = 1100;
+const FIELD_SOURCE_ID = 'field-polygons';
+const INCOMPLETE_SOURCE_ID = 'field-incomplete-lines';
+const HOLE_SOURCE_ID = 'field-hole-polygons';
+const TRACE_SOURCE_ID = 'field-trace-line';
+const FIELD_FILL_LAYER_ID = 'field-polygons-fill';
+const FIELD_LINE_LAYER_ID = 'field-polygons-line';
+const INCOMPLETE_LAYER_ID = 'field-incomplete-lines-layer';
+const HOLE_FILL_LAYER_ID = 'field-hole-polygons-fill';
+const HOLE_LINE_LAYER_ID = 'field-hole-polygons-line';
+const TRACE_LAYER_ID = 'field-trace-line-layer';
+
+type PixelPoint = {
+  x: number;
+  y: number;
+};
 
 type TracePoint = {
   latLng: LatLngPoint;
-  pixel: L.Point;
+  pixel: PixelPoint;
 };
 
 type ActiveTrace = {
@@ -41,17 +70,23 @@ type ActiveVertexDrag = {
   ring: 'outer' | 'hole';
   holeIndex?: number;
   index: number;
-  pointerId: number;
-  marker: L.Marker;
-  startPixel: L.Point;
+  marker: mapboxgl.Marker;
+  startPixel: PixelPoint;
   moved: boolean;
 };
 
-type GeocodeResult = {
-  display_name: string;
-  lat: string;
-  lon: string;
-  boundingbox?: [string, string, string, string];
+type MapboxGeocodeFeature = {
+  place_name?: string;
+  text?: string;
+  center?: [number, number];
+  bbox?: [number, number, number, number];
+  geometry?: {
+    coordinates?: [number, number];
+  };
+};
+
+type MapboxGeocodeResponse = {
+  features?: MapboxGeocodeFeature[];
 };
 
 type SelectedPoint =
@@ -61,49 +96,90 @@ type SelectedPoint =
 export function FieldMap({
   fields,
   selectedFieldId,
+  fitAll = false,
+  initialViewport,
+  guidedDrawing = false,
+  editable = true,
   onSelectField,
   onBoundaryChange,
+  onViewportChange,
 }: FieldMapProps) {
+  const selectedField = fields.find((field) => field.id === selectedFieldId);
+  const initialSelectedPoint = selectedField ? getFieldWeatherPoint(selectedField) : undefined;
+  const allFieldsViewKey = fitAll ? getAllFieldsViewKey(fields) : undefined;
+  const initialAllBounds = fitAll ? getBoundsForFields(fields) : undefined;
+  const initialViewKey = fitAll ? allFieldsViewKey : selectedFieldId;
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const mapRef = useRef<L.Map | null>(null);
-  const layerRef = useRef<L.LayerGroup | null>(null);
-  const traceLayerRef = useRef<L.Polyline | null>(null);
+  const mapRef = useRef<mapboxgl.Map | null>(null);
+  const markersRef = useRef<mapboxgl.Marker[]>([]);
+  const popupRef = useRef<mapboxgl.Popup | null>(null);
   const activeTraceRef = useRef<ActiveTrace | null>(null);
   const activeVertexDragRef = useRef<ActiveVertexDrag | null>(null);
   const suppressVertexClickRef = useRef(false);
-  const hasFitRef = useRef(false);
-  const lastCenteredFieldIdRef = useRef<string | undefined>();
+  const lastCenteredFieldIdRef = useRef<string | undefined>(
+    initialViewport || initialSelectedPoint || initialAllBounds ? initialViewKey : undefined,
+  );
   const lastGeocodeAtRef = useRef(0);
+  const wasGuidedDrawingRef = useRef(false);
+  const [mapReadyKey, setMapReadyKey] = useState(0);
   const [editMode, setEditMode] = useState<EditMode>('pan');
   const [isTracing, setIsTracing] = useState(false);
   const [selectedPoint, setSelectedPoint] = useState<SelectedPoint | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchStatus, setSearchStatus] = useState('');
-  const [hiddenSelectedFieldId, setHiddenSelectedFieldId] = useState<string | undefined>();
-  const selectedField = fields.find((field) => field.id === selectedFieldId);
+  const activeEditMode: EditMode = editable ? editMode : 'pan';
   const latestRef = useRef({
     fields,
     selectedFieldId,
-    editMode,
+    editMode: activeEditMode,
+    editable,
     onBoundaryChange,
+    onSelectField,
   });
 
   latestRef.current = {
     fields,
     selectedFieldId,
-    editMode,
+    editMode: activeEditMode,
+    editable,
     onBoundaryChange,
+    onSelectField,
   };
 
-  const center = useMemo<[number, number]>(() => {
-    const centered = fields.map(getFieldWeatherPoint).find(Boolean);
-    if (centered) return [centered.lat, centered.lng];
-    return DEFAULT_CENTER;
-  }, [fields]);
+  const center = useMemo<LatLngPoint>(() => {
+    const centered = (selectedField && getFieldWeatherPoint(selectedField))
+      ?? fields.map(getFieldWeatherPoint).find(Boolean);
+    return centered ?? DEFAULT_CENTER;
+  }, [fields, selectedField]);
 
   useEffect(() => {
     setSelectedPoint(null);
   }, [selectedFieldId]);
+
+  useEffect(() => {
+    const wasGuidedDrawing = wasGuidedDrawingRef.current;
+    wasGuidedDrawingRef.current = guidedDrawing;
+
+    if (!editable) {
+      setEditMode('pan');
+      setSelectedPoint(null);
+
+      const map = mapRef.current;
+      if (map && activeTraceRef.current) {
+        finishTrace(map.getCanvasContainer());
+      }
+      if (activeVertexDragRef.current) {
+        finishVertexDrag();
+      }
+      return;
+    }
+
+    if (guidedDrawing) {
+      setEditMode('draw');
+    } else if (wasGuidedDrawing) {
+      setEditMode('pan');
+    }
+  }, [editable, guidedDrawing]);
 
   useEffect(() => {
     if (editMode === 'pan') {
@@ -113,31 +189,36 @@ export function FieldMap({
 
   useLayoutEffect(() => {
     const map = mapRef.current;
-    if (!map || !selectedField || lastCenteredFieldIdRef.current === selectedField.id) return;
+    const viewKey = fitAll ? allFieldsViewKey : selectedField?.id;
+    if (!map || !viewKey || lastCenteredFieldIdRef.current === viewKey) return;
     if (activeTraceRef.current || activeVertexDragRef.current) return;
+
+    if (fitAll) {
+      const bounds = getBoundsForFields(fields);
+      lastCenteredFieldIdRef.current = viewKey;
+      if (bounds) {
+        fitMapBounds(map, bounds, 15, 86);
+      }
+      return;
+    }
+
+    if (!selectedField) return;
 
     const weatherPoint = getFieldWeatherPoint(selectedField);
     if (!weatherPoint) return;
 
-    setHiddenSelectedFieldId(selectedField.id);
     lastCenteredFieldIdRef.current = selectedField.id;
 
     if (selectedField.boundary.length >= 3) {
-      const bounds = L.latLngBounds(selectedField.boundary.map((point) => [point.lat, point.lng]));
-      if (bounds.isValid()) {
-        const revealSelectedField = () => setHiddenSelectedFieldId(undefined);
-        map.once('moveend zoomend', revealSelectedField);
-        window.setTimeout(revealSelectedField, 80);
-        map.fitBounds(bounds.pad(0.22), { maxZoom: 17, animate: false });
+      const bounds = getBoundsForPoints(selectedField.boundary);
+      if (bounds) {
+        fitMapBounds(map, bounds, 17, 84);
         return;
       }
     }
 
-    map.setView([weatherPoint.lat, weatherPoint.lng], Math.max(map.getZoom(), 15), {
-      animate: false,
-    });
-    setHiddenSelectedFieldId(undefined);
-  }, [selectedField]);
+    jumpToPoint(map, weatherPoint, Math.max(map.getZoom(), 15));
+  }, [allFieldsViewKey, fields, fitAll, mapReadyKey, selectedField]);
 
   useEffect(() => {
     if (
@@ -161,40 +242,86 @@ export function FieldMap({
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
 
-    const initialCenter = center;
-    const initialZoom = fields.length ? 13 : 4;
+    if (!MAPBOX_ACCESS_TOKEN) {
+      setSearchStatus('Mapbox token missing');
+      return;
+    }
 
-    const map = L.map(containerRef.current, {
-      center: initialCenter,
-      zoom: initialZoom,
-      zoomControl: false,
+    mapboxgl.accessToken = MAPBOX_ACCESS_TOKEN;
+
+    const initialBounds = !initialViewport
+      ? fitAll
+        ? initialAllBounds
+        : selectedField && selectedField.boundary.length >= 3
+          ? getBoundsForPoints(selectedField.boundary)
+          : undefined
+      : undefined;
+
+    const map = new mapboxgl.Map({
+      accessToken: MAPBOX_ACCESS_TOKEN,
+      container: containerRef.current,
+      style: 'mapbox://styles/mapbox/satellite-streets-v12',
+      ...(initialBounds
+        ? {
+            bounds: initialBounds,
+            fitBoundsOptions: { maxZoom: fitAll ? 15 : 17, padding: fitAll ? 86 : 84, duration: 0 },
+          }
+        : {
+            center: toLngLat(initialViewport?.center ?? center),
+            zoom: initialViewport?.zoom ?? (initialSelectedPoint ? 15 : fields.length ? 13 : 4),
+            bearing: initialViewport?.bearing ?? 0,
+            pitch: initialViewport?.pitch ?? 0,
+          }),
       attributionControl: true,
-      doubleClickZoom: false,
-      fadeAnimation: false,
-      markerZoomAnimation: false,
-      zoomAnimation: false,
     });
 
-    L.control.zoom({ position: 'topright' }).addTo(map);
-    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      maxZoom: 19,
-      attribution: '&copy; OpenStreetMap contributors',
-    }).addTo(map);
+    map.doubleClickZoom.disable();
+    map.addControl(
+      new mapboxgl.NavigationControl({
+        showCompass: false,
+        visualizePitch: false,
+      }),
+      'top-right',
+    );
 
-    layerRef.current = L.layerGroup().addTo(map);
-    traceLayerRef.current = L.polyline([], {
-      color: '#d9a441',
-      weight: 5,
-      opacity: 0.95,
-      lineCap: 'round',
-      lineJoin: 'round',
-    }).addTo(map);
+    const popup = new mapboxgl.Popup({
+      closeButton: false,
+      closeOnClick: false,
+      offset: 12,
+      className: 'field-map-popup',
+    });
+    popupRef.current = popup;
+    let disposed = false;
 
-    const container = map.getContainer();
+    const container = map.getCanvasContainer();
     container.addEventListener('pointerdown', handlePointerDown);
     container.addEventListener('pointermove', handlePointerMove);
     container.addEventListener('pointerup', handlePointerUp);
     container.addEventListener('pointercancel', cancelTrace);
+
+    function handleLayerClick(event: mapboxgl.MapMouseEvent) {
+      const properties = getLayerFeatureProperties(event);
+      const fieldId = properties?.id;
+      if (typeof fieldId === 'string') {
+        latestRef.current.onSelectField(fieldId);
+      }
+    }
+
+    function showFieldPopup(event: mapboxgl.MapMouseEvent) {
+      map.getCanvas().style.cursor = 'pointer';
+      const properties = getLayerFeatureProperties(event);
+      const name = properties?.name;
+      const acres = properties?.acres;
+      if (typeof name === 'string') {
+        const acresText = typeof acres === 'number' ? ` - ${formatNumber(acres, 2)} ac` : '';
+        popup.setLngLat(event.lngLat).setHTML(escapeHtml(`${name}${acresText}`)).addTo(map);
+      }
+    }
+
+    function hideFieldPopup() {
+      map.getCanvas().style.cursor = '';
+      popup.remove();
+    }
 
     function handlePointerDown(event: PointerEvent) {
       if (event.pointerType === 'mouse' && event.button !== 0) return;
@@ -202,12 +329,12 @@ export function FieldMap({
 
       const latest = latestRef.current;
       const field = latest.fields.find((item) => item.id === latest.selectedFieldId);
-      if (!field || latest.editMode !== 'draw') return;
+      if (!field || !latest.editable || latest.editMode !== 'draw') return;
 
       event.preventDefault();
       event.stopPropagation();
 
-      map.dragging.disable();
+      map.dragPan.disable();
       container.setPointerCapture?.(event.pointerId);
 
       const tracePoint = getTracePoint(map, event);
@@ -231,8 +358,8 @@ export function FieldMap({
 
       const nextPoint = getTracePoint(map, event);
       const lastPoint = trace.points[trace.points.length - 1];
-      const distanceFromLast = nextPoint.pixel.distanceTo(lastPoint.pixel);
-      const distanceFromStart = nextPoint.pixel.distanceTo(trace.points[0].pixel);
+      const distanceFromLast = pixelDistance(nextPoint.pixel, lastPoint.pixel);
+      const distanceFromStart = pixelDistance(nextPoint.pixel, trace.points[0].pixel);
 
       if (distanceFromStart > 8) {
         trace.moved = true;
@@ -257,11 +384,13 @@ export function FieldMap({
         const finalPoint = getTracePoint(map, event);
         const lastPoint = trace.points[trace.points.length - 1];
 
-        if (finalPoint.pixel.distanceTo(lastPoint.pixel) > 4) {
+        if (pixelDistance(finalPoint.pixel, lastPoint.pixel) > 4) {
           trace.points.push(finalPoint);
         }
 
         if (field) {
+          if (!latest.editable) return;
+
           const generated = trace.moved
             ? simplifyTrace(trace.points).map((point) => point.latLng)
             : [trace.points[0].latLng];
@@ -308,120 +437,172 @@ export function FieldMap({
       finishTrace(container);
     }
 
+    function handleMapLoad() {
+      if (disposed) return;
+      try {
+        ensureMapLayers(map);
+        map.on('click', FIELD_FILL_LAYER_ID, handleLayerClick);
+        map.on('click', HOLE_FILL_LAYER_ID, handleLayerClick);
+        map.on('mousemove', FIELD_FILL_LAYER_ID, showFieldPopup);
+        map.on('mouseleave', FIELD_FILL_LAYER_ID, hideFieldPopup);
+        map.on('mousemove', HOLE_FILL_LAYER_ID, showFieldPopup);
+        map.on('mouseleave', HOLE_FILL_LAYER_ID, hideFieldPopup);
+        reportViewport();
+        setMapReadyKey((key) => key + 1);
+      } catch (error) {
+        console.error('Could not prepare field map layers', error);
+        setSearchStatus('Could not prepare the map');
+      }
+    }
+
+    function reportViewport() {
+      if (!onViewportChange) return;
+      const mapCenter = map.getCenter();
+      onViewportChange({
+        center: { lat: mapCenter.lat, lng: mapCenter.lng },
+        zoom: map.getZoom(),
+        bearing: map.getBearing(),
+        pitch: map.getPitch(),
+      });
+    }
+
+    map.on('load', handleMapLoad);
+    map.on('move', reportViewport);
+
     mapRef.current = map;
 
     return () => {
+      disposed = true;
+      map.off('load', handleMapLoad);
+      map.off('move', reportViewport);
       container.removeEventListener('pointerdown', handlePointerDown);
       container.removeEventListener('pointermove', handlePointerMove);
       container.removeEventListener('pointerup', handlePointerUp);
       container.removeEventListener('pointercancel', cancelTrace);
+      clearMarkers();
+      popup.remove();
       map.remove();
       mapRef.current = null;
-      traceLayerRef.current = null;
+      popupRef.current = null;
     };
   }, []);
 
   useEffect(() => {
     const map = mapRef.current;
-    const layers = layerRef.current;
-    if (!map || !layers) return;
-
-    map.stop();
-    layers.clearLayers();
-    const bounds = L.latLngBounds([]);
+    if (!map || !mapReadyKey) return;
+    if (!map.isStyleLoaded()) {
+      const retryWhenStyleLoads = () => setMapReadyKey((key) => key + 1);
+      map.once('style.load', retryWhenStyleLoads);
+      return () => {
+        map.off('style.load', retryWhenStyleLoads);
+      };
+    }
 
     try {
+      map.stop();
+      ensureMapLayers(map);
+      clearMarkers();
+      const fieldFeatures: Feature[] = [];
+      const incompleteFeatures: Feature[] = [];
+      const holeFeatures: Feature[] = [];
       fields.forEach((field) => {
         const isSelected = field.id === selectedFieldId;
-        if (isSelected && hiddenSelectedFieldId === field.id) {
-          return;
-        }
 
-        const stroke = isSelected ? '#1e1f1c' : field.color;
-        const fillOpacity = isSelected ? 0.28 : 0.16;
+        const properties = {
+          id: field.id,
+          name: field.name,
+          color: field.color,
+          selected: isSelected,
+          acres: getCalculatedFieldAcres(field),
+        };
 
         if (field.boundary.length >= 3) {
-          const polygon = L.polygon(
-            field.boundary.map((point) => [point.lat, point.lng] as L.LatLngExpression),
-            {
-              color: stroke,
-              fillColor: field.color,
-              fillOpacity,
-              weight: isSelected ? 4 : 2,
+          fieldFeatures.push({
+            type: 'Feature',
+            properties,
+            geometry: {
+              type: 'Polygon',
+              coordinates: [
+                ringToCoordinates(field.boundary),
+                ...getValidHoles(field).map(ringToCoordinates),
+              ],
             },
-          );
-          polygon.on('click', (event) => {
-            L.DomEvent.stop(event);
-            onSelectField(field.id);
           });
-          polygon.bindTooltip(`${field.name} - ${formatNumber(getCalculatedFieldAcres(field), 2)} ac`);
-          polygon.addTo(layers);
-          polygon.getBounds().isValid() && bounds.extend(polygon.getBounds());
 
           getValidHoles(field).forEach((hole) => {
-            const exclusion = L.polygon(
-              hole.map((point) => [point.lat, point.lng] as L.LatLngExpression),
-              {
-                color: '#d9a441',
-                fillColor: '#f6f0e5',
-                fillOpacity: 0.82,
-                lineCap: 'round',
-                lineJoin: 'round',
-                weight: isSelected ? 3 : 2,
+            holeFeatures.push({
+              type: 'Feature',
+              properties,
+              geometry: {
+                type: 'Polygon',
+                coordinates: [ringToCoordinates(hole)],
               },
-            );
-            exclusion.on('click', (event) => {
-              L.DomEvent.stop(event);
-              onSelectField(field.id);
             });
-            exclusion.addTo(layers);
           });
         }
 
-        if (field.boundary.length > 0 && field.boundary.length < 3) {
-          const polyline = L.polyline(
-            field.boundary.map((point) => [point.lat, point.lng]),
-            {
-              color: field.color,
-              weight: 3,
-              dashArray: '6 6',
+        if (field.boundary.length > 1 && field.boundary.length < 3) {
+          incompleteFeatures.push({
+            type: 'Feature',
+            properties,
+            geometry: {
+              type: 'LineString',
+              coordinates: field.boundary.map(toLngLat),
             },
-          );
-          polyline.addTo(layers);
+          });
         }
 
-        field.boundary.forEach((point) => bounds.extend([point.lat, point.lng]));
+        if (!editable && field.boundary.length < 3) {
+          const point = getFieldWeatherPoint(field);
+          if (point) {
+            markersRef.current.push(
+              addFieldLocationMarker(
+                map,
+                field,
+                point,
+                isSelected,
+                (fieldId) => latestRef.current.onSelectField(fieldId),
+              ),
+            );
+          }
+        }
 
-        if (editMode === 'draw') {
+        if (editable && editMode === 'draw') {
           if (isSelected) {
-            addEditableBoundaryHandles(layers, field);
+            addEditableBoundaryHandles(map, field);
           } else {
-            addReadOnlyBoundaryDots(layers, field, onSelectField);
+            markersRef.current.push(
+              ...addReadOnlyBoundaryDots(map, field, (fieldId) => latestRef.current.onSelectField(fieldId)),
+            );
           }
         }
       });
 
-      if (!hasFitRef.current) {
-        if (bounds.isValid()) {
-          map.fitBounds(bounds.pad(0.25), { maxZoom: 15, animate: false });
-        }
-        hasFitRef.current = true;
-      }
+      setGeoJsonSource(map, FIELD_SOURCE_ID, featureCollection(fieldFeatures));
+      setGeoJsonSource(map, INCOMPLETE_SOURCE_ID, featureCollection(incompleteFeatures));
+      setGeoJsonSource(map, HOLE_SOURCE_ID, featureCollection(holeFeatures));
     } catch (error) {
       console.error('Could not draw field map layers', error);
       setSearchStatus('Could not draw this boundary');
     }
-  }, [editMode, fields, hiddenSelectedFieldId, onSelectField, selectedFieldId, selectedPoint]);
+  }, [
+    editMode,
+    editable,
+    fields,
+    mapReadyKey,
+    selectedFieldId,
+    selectedPoint,
+  ]);
 
-  function addEditableBoundaryHandles(layers: L.LayerGroup, field: Field) {
-    addEditableRingHandles(layers, field, field.boundary, 'outer');
+  function addEditableBoundaryHandles(map: mapboxgl.Map, field: Field) {
+    addEditableRingHandles(map, field, field.boundary, 'outer');
     getValidHoles(field).forEach((hole, holeIndex) => {
-      addEditableRingHandles(layers, field, hole, 'hole', holeIndex);
+      addEditableRingHandles(map, field, hole, 'hole', holeIndex);
     });
   }
 
   function addEditableRingHandles(
-    layers: L.LayerGroup,
+    map: mapboxgl.Map,
     field: Field,
     ring: LatLngPoint[],
     ringType: 'outer' | 'hole',
@@ -434,14 +615,20 @@ export function FieldMap({
           : selectedPoint?.ring === 'hole' &&
             selectedPoint.holeIndex === holeIndex &&
             selectedPoint.index === index;
-      const vertex = L.marker([point.lat, point.lng], {
-        icon: vertexIcon(field.color, isSelected),
-        keyboard: false,
-        zIndexOffset: isSelected ? 1000 : 700,
-      });
+      const element = createVertexElement(field.color, isSelected);
+      element.title = `${ringType === 'hole' ? 'Exclusion' : 'Point'} ${index + 1}`;
 
-      vertex.on('click', (event) => {
-        L.DomEvent.stop(event);
+      const vertex = new mapboxgl.Marker({
+        element,
+        anchor: 'center',
+        draggable: true,
+      })
+        .setLngLat(toLngLat(point))
+        .addTo(map);
+
+      element.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
         if (suppressVertexClickRef.current) {
           suppressVertexClickRef.current = false;
           return;
@@ -454,134 +641,95 @@ export function FieldMap({
         );
       });
 
-      vertex.bindTooltip(`${ringType === 'hole' ? 'Exclusion' : 'Point'} ${index + 1}`);
-      vertex.addTo(layers);
-      wireVertexDrag(vertex, field.id, ringType, index, holeIndex);
-    });
-  }
-
-  function wireVertexDrag(
-    vertex: L.Marker,
-    fieldId: string,
-    ring: 'outer' | 'hole',
-    index: number,
-    holeIndex?: number,
-  ) {
-    const element = vertex.getElement();
-    const map = mapRef.current;
-    if (!element || !map) return;
-
-    element.addEventListener('pointerdown', (event) => {
-      if (event.pointerType === 'mouse' && event.button !== 0) return;
-      if (latestRef.current.editMode !== 'draw') return;
-
-      event.preventDefault();
-      event.stopPropagation();
-
-      map.dragging.disable();
-      element.setPointerCapture?.(event.pointerId);
-      activeVertexDragRef.current = {
-        fieldId,
-        ring,
-        holeIndex,
-        index,
-        pointerId: event.pointerId,
-        marker: vertex,
-        startPixel: map.mouseEventToContainerPoint(event),
-        moved: false,
-      };
-    });
-
-    element.addEventListener('pointermove', (event) => {
-      const drag = activeVertexDragRef.current;
-      if (
-        !drag ||
-        drag.pointerId !== event.pointerId ||
-        drag.fieldId !== fieldId ||
-        drag.ring !== ring ||
-        drag.holeIndex !== holeIndex ||
-        drag.index !== index
-      ) {
-        return;
-      }
-
-      event.preventDefault();
-      event.stopPropagation();
-
-      const latLng = map.mouseEventToLatLng(event);
-      const pixel = map.mouseEventToContainerPoint(event);
-      drag.marker.setLatLng(latLng);
-      drag.moved = drag.moved || pixel.distanceTo(drag.startPixel) > 3;
-      map.panInside(latLng, {
-        paddingTopLeft: L.point(80, 130),
-        paddingBottomRight: L.point(80, 80),
+      vertex.on('dragstart', () => {
+        map.dragPan.disable();
+        activeVertexDragRef.current = {
+          fieldId: field.id,
+          ring: ringType,
+          holeIndex,
+          index,
+          marker: vertex,
+          startPixel: projectPoint(map, point),
+          moved: false,
+        };
       });
-    });
 
-    element.addEventListener('pointerup', (event) => {
-      const drag = activeVertexDragRef.current;
-      if (
-        !drag ||
-        drag.pointerId !== event.pointerId ||
-        drag.fieldId !== fieldId ||
-        drag.ring !== ring ||
-        drag.holeIndex !== holeIndex ||
-        drag.index !== index
-      ) {
-        return;
-      }
-
-      event.preventDefault();
-      event.stopPropagation();
-
-      if (drag.moved) {
-        const currentField = latestRef.current.fields.find((item) => item.id === fieldId);
-        if (currentField) {
-          const latLng = drag.marker.getLatLng();
-          if (ring === 'outer') {
-            const next = currentField.boundary.map((existing, pointIndex) =>
-              pointIndex === index ? toPoint(latLng) : existing,
-            );
-            latestRef.current.onBoundaryChange(fieldId, next, currentField.holes ?? []);
-          } else {
-            const nextHoles = (currentField.holes ?? []).map((hole, currentHoleIndex) =>
-              currentHoleIndex === holeIndex
-                ? hole.map((existing, pointIndex) =>
-                    pointIndex === index ? toPoint(latLng) : existing,
-                  )
-                : hole,
-            );
-            latestRef.current.onBoundaryChange(fieldId, currentField.boundary, nextHoles);
-          }
+      vertex.on('drag', () => {
+        const drag = activeVertexDragRef.current;
+        if (
+          !drag ||
+          drag.fieldId !== field.id ||
+          drag.ring !== ringType ||
+          drag.holeIndex !== holeIndex ||
+          drag.index !== index
+        ) {
+          return;
         }
-        suppressVertexClick();
-      }
 
-      setSelectedPoint(
-        ring === 'outer'
-          ? { ring: 'outer', index }
-          : { ring: 'hole', holeIndex: holeIndex ?? 0, index },
-      );
-      finishVertexDrag(element, event.pointerId);
-    });
+        const latLng = toPoint(vertex.getLngLat());
+        const pixel = projectPoint(map, latLng);
+        drag.moved = drag.moved || pixelDistance(pixel, drag.startPixel) > 3;
+        panMapNearEdge(map, pixel);
+      });
 
-    element.addEventListener('pointercancel', (event) => {
-      const drag = activeVertexDragRef.current;
-      if (!drag || drag.pointerId !== event.pointerId) return;
-      event.preventDefault();
-      event.stopPropagation();
-      finishVertexDrag(element, event.pointerId);
+      vertex.on('dragend', () => {
+        const drag = activeVertexDragRef.current;
+        if (!latestRef.current.editable) {
+          finishVertexDrag();
+          return;
+        }
+        if (
+          !drag ||
+          drag.fieldId !== field.id ||
+          drag.ring !== ringType ||
+          drag.holeIndex !== holeIndex ||
+          drag.index !== index
+        ) {
+          finishVertexDrag();
+          return;
+        }
+
+        if (drag.moved) {
+          const currentField = latestRef.current.fields.find((item) => item.id === field.id);
+          if (currentField) {
+            const latLng = toPoint(vertex.getLngLat());
+            if (ringType === 'outer') {
+              const next = currentField.boundary.map((existing, pointIndex) =>
+                pointIndex === index ? latLng : existing,
+              );
+              latestRef.current.onBoundaryChange(field.id, next, currentField.holes ?? []);
+            } else {
+              const nextHoles = (currentField.holes ?? []).map((hole, currentHoleIndex) =>
+                currentHoleIndex === holeIndex
+                  ? hole.map((existing, pointIndex) => (pointIndex === index ? latLng : existing))
+                  : hole,
+              );
+              latestRef.current.onBoundaryChange(field.id, currentField.boundary, nextHoles);
+            }
+          }
+          suppressVertexClick();
+        }
+
+        setSelectedPoint(
+          ringType === 'outer'
+            ? { ring: 'outer', index }
+            : { ring: 'hole', holeIndex: holeIndex ?? 0, index },
+        );
+        finishVertexDrag();
+      });
+
+      markersRef.current.push(vertex);
     });
   }
 
   function undoBoundaryPoint() {
-    if (!selectedField) return;
+    if (!editable || !selectedField) return;
     onBoundaryChange(selectedField.id, selectedField.boundary.slice(0, -1), selectedField.holes ?? []);
     setSelectedPoint(null);
   }
 
   function removeSelectedVertex() {
-    if (!selectedField || selectedPoint === null) return;
+    if (!editable || !selectedField || selectedPoint === null) return;
     if (selectedPoint.ring === 'outer') {
       onBoundaryChange(
         selectedField.id,
@@ -602,13 +750,16 @@ export function FieldMap({
   }
 
   function clearBoundary() {
-    if (!selectedField) return;
+    if (!editable || !selectedField) return;
+    if (!window.confirm('Clear the entire field outline?')) return;
     onBoundaryChange(selectedField.id, [], []);
     setSelectedPoint(null);
   }
 
   function updateTracePreview(points: TracePoint[]) {
-    traceLayerRef.current?.setLatLngs(points.map((point) => [point.latLng.lat, point.latLng.lng]));
+    const map = mapRef.current;
+    if (!map || !map.isStyleLoaded()) return;
+    setGeoJsonSource(map, TRACE_SOURCE_ID, traceFeatureCollection(points));
   }
 
   function finishTrace(container: HTMLElement) {
@@ -619,17 +770,17 @@ export function FieldMap({
     }
 
     activeTraceRef.current = null;
-    traceLayerRef.current?.setLatLngs([]);
-    mapRef.current?.dragging.enable();
+    const map = mapRef.current;
+    if (map) {
+      setGeoJsonSource(map, TRACE_SOURCE_ID, featureCollection([]));
+      map.dragPan.enable();
+    }
     setIsTracing(false);
   }
 
-  function finishVertexDrag(element: HTMLElement, pointerId: number) {
-    if (element.hasPointerCapture?.(pointerId)) {
-      element.releasePointerCapture(pointerId);
-    }
+  function finishVertexDrag() {
     activeVertexDragRef.current = null;
-    mapRef.current?.dragging.enable();
+    mapRef.current?.dragPan.enable();
   }
 
   function suppressVertexClick() {
@@ -639,19 +790,32 @@ export function FieldMap({
     }, 250);
   }
 
+  function clearMarkers() {
+    markersRef.current.forEach((marker) => marker.remove());
+    markersRef.current = [];
+  }
+
   function recenter() {
     const map = mapRef.current;
     if (!map) return;
 
-    if (selectedField?.boundary.length) {
-      const bounds = L.latLngBounds(selectedField.boundary.map((point) => [point.lat, point.lng]));
-      if (bounds.isValid()) {
-        map.fitBounds(bounds.pad(0.24), { maxZoom: 17, animate: false });
+    if (fitAll) {
+      const bounds = getBoundsForFields(fields);
+      if (bounds) {
+        fitMapBounds(map, bounds, 15, 86);
         return;
       }
     }
 
-    map.setView(center, fields.length ? 13 : 4, { animate: false });
+    if (selectedField?.boundary.length) {
+      const bounds = getBoundsForPoints(selectedField.boundary);
+      if (bounds) {
+        fitMapBounds(map, bounds, 17, 84);
+        return;
+      }
+    }
+
+    jumpToPoint(map, center, fields.length ? 13 : 4);
   }
 
   async function searchLocation(event: FormEvent<HTMLFormElement>) {
@@ -659,6 +823,11 @@ export function FieldMap({
     const map = mapRef.current;
     const query = searchQuery.trim();
     if (!map || !query) return;
+
+    if (!MAPBOX_ACCESS_TOKEN) {
+      setSearchStatus('Mapbox token missing');
+      return;
+    }
 
     const elapsed = Date.now() - lastGeocodeAtRef.current;
     if (elapsed < MIN_GEOCODE_INTERVAL_MS) {
@@ -670,11 +839,13 @@ export function FieldMap({
     setSearchStatus('Searching');
 
     try {
-      const url = new URL('https://nominatim.openstreetmap.org/search');
-      url.searchParams.set('format', 'jsonv2');
-      url.searchParams.set('q', query);
+      const url = new URL(
+        `https://api.mapbox.com/geocoding/v5/mapbox.places/${encodeURIComponent(query)}.json`,
+      );
+      url.searchParams.set('access_token', MAPBOX_ACCESS_TOKEN);
       url.searchParams.set('limit', '1');
-      url.searchParams.set('addressdetails', '1');
+      url.searchParams.set('country', 'us');
+      url.searchParams.set('types', 'address,place,postcode,locality,neighborhood,poi');
 
       const response = await fetch(url.toString(), {
         headers: {
@@ -686,28 +857,25 @@ export function FieldMap({
         throw new Error(`Search failed: ${response.status}`);
       }
 
-      const results = (await response.json()) as GeocodeResult[];
-      const result = results[0];
-      if (!result) {
+      const results = (await response.json()) as MapboxGeocodeResponse;
+      const result = results.features?.[0];
+      const centerPoint = getFeatureCenter(result);
+      if (!result || !centerPoint) {
         setSearchStatus('No results');
         return;
       }
 
-      if (result.boundingbox) {
-        const [south, north, west, east] = result.boundingbox.map(Number);
-        const bounds = L.latLngBounds([south, west], [north, east]);
-        if (bounds.isValid()) {
-          map.fitBounds(bounds.pad(0.25), { maxZoom: 17, animate: false });
-        } else {
-          map.setView([Number(result.lat), Number(result.lon)], 16, { animate: false });
-        }
+      if (result.bbox) {
+        const [west, south, east, north] = result.bbox;
+        const bounds = new mapboxgl.LngLatBounds([west, south], [east, north]);
+        fitMapBounds(map, bounds, 17, 84);
       } else {
-        map.setView([Number(result.lat), Number(result.lon)], 16, { animate: false });
+        jumpToPoint(map, centerPoint, 16);
       }
 
       lastCenteredFieldIdRef.current = undefined;
       setEditMode('pan');
-      setSearchStatus(shortPlaceName(result.display_name));
+      setSearchStatus(shortPlaceName(result.place_name ?? result.text ?? 'Found'));
     } catch (error) {
       setSearchStatus(error instanceof Error ? error.message : 'Search failed');
     }
@@ -716,65 +884,86 @@ export function FieldMap({
   const selectedAcres = selectedField ? getCalculatedFieldAcres(selectedField) : 0;
 
   return (
-    <div className={`field-map-shell ${editMode === 'draw' ? 'draw-mode' : 'pan-mode'} ${isTracing ? 'tracing' : ''}`}>
+    <div className={`field-map-shell ${activeEditMode === 'draw' ? 'draw-mode' : 'pan-mode'} ${isTracing ? 'tracing' : ''}`}>
       <div ref={containerRef} className="field-map" />
-      <form className="map-search" onSubmit={searchLocation}>
-        <Search size={17} />
+      <form className="map-search" role="search" aria-label="Search map location" onSubmit={searchLocation}>
+        <Search size={17} aria-hidden="true" />
         <input
           value={searchQuery}
           onChange={(event) => setSearchQuery(event.target.value)}
           placeholder="Search address or place"
           aria-label="Search address or place"
         />
-        <button type="submit">Go</button>
-        {searchStatus && <span>{searchStatus}</span>}
+        <button type="submit" aria-label="Search map for this location">Go</button>
+        {searchStatus && (
+          <span role="status" aria-live="polite" aria-atomic="true">
+            {searchStatus}
+          </span>
+        )}
       </form>
-      <div className="map-toolbar" aria-label="Map tools">
+      <div className="map-toolbar" role="toolbar" aria-label="Map tools">
         <button
-          className={editMode === 'pan' ? 'icon-button active' : 'icon-button'}
+          className={activeEditMode === 'pan' ? 'icon-button active' : 'icon-button'}
           title="Pan map"
+          aria-label="Pan map"
+          aria-pressed={activeEditMode === 'pan'}
           type="button"
           onClick={() => setEditMode('pan')}
         >
-          <Hand size={18} />
+          <Hand size={18} aria-hidden="true" />
         </button>
-        <button
-          className={editMode === 'draw' ? 'icon-button active' : 'icon-button'}
-          title="Draw boundary"
-          type="button"
-          onClick={() => setEditMode('draw')}
-        >
-          <PencilLine size={18} />
-        </button>
+        {editable && (
+          <>
+            <button
+              className={activeEditMode === 'draw' ? 'icon-button active' : 'icon-button'}
+              title="Draw boundary"
+              aria-label="Draw boundary"
+              aria-pressed={activeEditMode === 'draw'}
+              type="button"
+              onClick={() => setEditMode('draw')}
+            >
+              <PencilLine size={18} aria-hidden="true" />
+            </button>
+            <button
+              className="icon-button"
+              title="Undo last point"
+              aria-label="Undo last boundary point"
+              type="button"
+              onClick={undoBoundaryPoint}
+              disabled={!selectedField?.boundary.length}
+            >
+              <Undo2 size={18} aria-hidden="true" />
+            </button>
+            <button
+              className="icon-button"
+              title="Delete selected point"
+              aria-label="Delete selected boundary point"
+              type="button"
+              onClick={removeSelectedVertex}
+              disabled={selectedPoint === null}
+            >
+              <Trash2 size={18} aria-hidden="true" />
+            </button>
+            <button
+              className="icon-button"
+              title="Clear boundary"
+              aria-label="Clear field boundary"
+              type="button"
+              onClick={clearBoundary}
+              disabled={!selectedField?.boundary.length}
+            >
+              <Trash2 size={18} aria-hidden="true" />
+            </button>
+          </>
+        )}
         <button
           className="icon-button"
-          title="Undo last point"
+          title="Recenter map"
+          aria-label="Recenter map"
           type="button"
-          onClick={undoBoundaryPoint}
-          disabled={!selectedField?.boundary.length}
+          onClick={recenter}
         >
-          <Undo2 size={18} />
-        </button>
-        <button
-          className="icon-button"
-          title="Delete selected point"
-          type="button"
-          onClick={removeSelectedVertex}
-          disabled={selectedPoint === null}
-        >
-          <Trash2 size={18} />
-        </button>
-        <button
-          className="icon-button"
-          title="Clear boundary"
-          type="button"
-          onClick={clearBoundary}
-          disabled={!selectedField?.boundary.length}
-        >
-          <Trash2 size={18} />
-        </button>
-        <button className="icon-button" title="Recenter map" type="button" onClick={recenter}>
-          <RotateCcw size={18} />
+          <RotateCcw size={18} aria-hidden="true" />
         </button>
       </div>
 
@@ -793,31 +982,65 @@ export function FieldMap({
 }
 
 function addReadOnlyBoundaryDots(
-  layers: L.LayerGroup,
+  map: mapboxgl.Map,
   field: Field,
   onSelectField: (fieldId: string) => void,
 ) {
-  field.boundary.forEach((point) => {
-    const vertex = L.circleMarker([point.lat, point.lng], {
-      radius: 4,
-      color: '#ffffff',
-      fillColor: field.color,
-      fillOpacity: 1,
-      weight: 2,
-    });
-    vertex.on('click', (event) => {
-      L.DomEvent.stop(event);
+  return field.boundary.map((point) => {
+    const element = createReadOnlyVertexElement(field.color);
+    element.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
       onSelectField(field.id);
     });
-    vertex.addTo(layers);
+
+    const marker = new mapboxgl.Marker({
+      element,
+      anchor: 'center',
+    })
+      .setLngLat(toLngLat(point))
+      .addTo(map);
+    return marker;
   });
 }
 
-function getTracePoint(map: L.Map, event: PointerEvent): TracePoint {
-  const latLng = map.mouseEventToLatLng(event);
+function addFieldLocationMarker(
+  map: mapboxgl.Map,
+  field: Field,
+  point: LatLngPoint,
+  selected: boolean,
+  onSelectField: (fieldId: string) => void,
+) {
+  const element = document.createElement('button');
+  element.type = 'button';
+  element.className = selected ? 'field-location-marker selected' : 'field-location-marker';
+  element.style.setProperty('--field-color', field.color);
+  element.setAttribute('aria-label', `Select ${field.name}`);
+
+  const dot = document.createElement('span');
+  dot.className = 'field-location-marker-dot';
+  dot.setAttribute('aria-hidden', 'true');
+
+  const label = document.createElement('span');
+  label.textContent = field.name;
+  element.append(dot, label);
+  element.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    onSelectField(field.id);
+  });
+
+  return new mapboxgl.Marker({ element, anchor: 'bottom' })
+    .setLngLat(toLngLat(point))
+    .addTo(map);
+}
+
+function getTracePoint(map: mapboxgl.Map, event: PointerEvent): TracePoint {
+  const pixel = getEventPixel(map, event);
+  const latLng = map.unproject([pixel.x, pixel.y]);
   return {
     latLng: toPoint(latLng),
-    pixel: map.mouseEventToContainerPoint(event),
+    pixel,
   };
 }
 
@@ -865,12 +1088,12 @@ function ramerDouglasPeucker(points: TracePoint[], tolerance: number): TracePoin
   return [...left.slice(0, -1), ...right];
 }
 
-function perpendicularDistance(point: L.Point, start: L.Point, end: L.Point) {
+function perpendicularDistance(point: PixelPoint, start: PixelPoint, end: PixelPoint) {
   const dx = end.x - start.x;
   const dy = end.y - start.y;
 
   if (dx === 0 && dy === 0) {
-    return point.distanceTo(start);
+    return pixelDistance(point, start);
   }
 
   return Math.abs(dy * point.x - dx * point.y + end.x * start.y - end.y * start.x) /
@@ -880,7 +1103,7 @@ function perpendicularDistance(point: L.Point, start: L.Point, end: L.Point) {
 function dedupeTracePoints(points: TracePoint[]) {
   return points.filter((point, index, all) => {
     if (index === 0) return true;
-    return point.pixel.distanceTo(all[index - 1].pixel) > 2;
+    return pixelDistance(point.pixel, all[index - 1].pixel) > 2;
   });
 }
 
@@ -909,7 +1132,7 @@ function shouldCreateHole(field: Field, tracePoints: TracePoint[], generated: La
 
   const start = tracePoints[0].pixel;
   const end = tracePoints[tracePoints.length - 1].pixel;
-  if (start.distanceTo(end) > TRACE_HOLE_CLOSE_DISTANCE_PX) {
+  if (pixelDistance(start, end) > TRACE_HOLE_CLOSE_DISTANCE_PX) {
     return false;
   }
 
@@ -1034,29 +1257,301 @@ function distanceMeters(a: LatLngPoint, b: LatLngPoint) {
   return Math.sqrt(latMeters * latMeters + lngMeters * lngMeters);
 }
 
+function ensureMapLayers(map: mapboxgl.Map) {
+  if (!map.getSource(FIELD_SOURCE_ID)) {
+    map.addSource(FIELD_SOURCE_ID, {
+      type: 'geojson',
+      data: featureCollection([]),
+    });
+  }
+
+  if (!map.getSource(INCOMPLETE_SOURCE_ID)) {
+    map.addSource(INCOMPLETE_SOURCE_ID, {
+      type: 'geojson',
+      data: featureCollection([]),
+    });
+  }
+
+  if (!map.getSource(HOLE_SOURCE_ID)) {
+    map.addSource(HOLE_SOURCE_ID, {
+      type: 'geojson',
+      data: featureCollection([]),
+    });
+  }
+
+  if (!map.getSource(TRACE_SOURCE_ID)) {
+    map.addSource(TRACE_SOURCE_ID, {
+      type: 'geojson',
+      data: featureCollection([]),
+    });
+  }
+
+  if (!map.getLayer(FIELD_FILL_LAYER_ID)) {
+    map.addLayer({
+      id: FIELD_FILL_LAYER_ID,
+      type: 'fill',
+      source: FIELD_SOURCE_ID,
+      paint: {
+        'fill-color': ['get', 'color'],
+        'fill-opacity': ['case', ['boolean', ['get', 'selected'], false], 0.28, 0.16],
+      },
+    });
+  }
+
+  if (!map.getLayer(FIELD_LINE_LAYER_ID)) {
+    map.addLayer({
+      id: FIELD_LINE_LAYER_ID,
+      type: 'line',
+      source: FIELD_SOURCE_ID,
+      paint: {
+        'line-color': ['case', ['boolean', ['get', 'selected'], false], '#1e1f1c', ['get', 'color']],
+        'line-width': ['case', ['boolean', ['get', 'selected'], false], 4, 2],
+      },
+    });
+  }
+
+  if (!map.getLayer(INCOMPLETE_LAYER_ID)) {
+    map.addLayer({
+      id: INCOMPLETE_LAYER_ID,
+      type: 'line',
+      source: INCOMPLETE_SOURCE_ID,
+      paint: {
+        'line-color': ['get', 'color'],
+        'line-width': 3,
+        'line-dasharray': [2, 2],
+      },
+    });
+  }
+
+  if (!map.getLayer(HOLE_FILL_LAYER_ID)) {
+    map.addLayer({
+      id: HOLE_FILL_LAYER_ID,
+      type: 'fill',
+      source: HOLE_SOURCE_ID,
+      paint: {
+        'fill-color': '#f6f0e5',
+        'fill-opacity': 0.82,
+      },
+    });
+  }
+
+  if (!map.getLayer(HOLE_LINE_LAYER_ID)) {
+    map.addLayer({
+      id: HOLE_LINE_LAYER_ID,
+      type: 'line',
+      source: HOLE_SOURCE_ID,
+      paint: {
+        'line-color': '#d9a441',
+        'line-width': ['case', ['boolean', ['get', 'selected'], false], 3, 2],
+      },
+    });
+  }
+
+  if (!map.getLayer(TRACE_LAYER_ID)) {
+    map.addLayer({
+      id: TRACE_LAYER_ID,
+      type: 'line',
+      source: TRACE_SOURCE_ID,
+      paint: {
+        'line-color': '#d9a441',
+        'line-width': 5,
+        'line-opacity': 0.95,
+      },
+      layout: {
+        'line-cap': 'round',
+        'line-join': 'round',
+      },
+    });
+  }
+}
+
+function setGeoJsonSource(map: mapboxgl.Map, sourceId: string, data: FeatureCollection) {
+  const source = map.getSource(sourceId) as GeoJSONSource | undefined;
+  source?.setData(data);
+}
+
+function featureCollection(features: Feature[]): FeatureCollection {
+  return {
+    type: 'FeatureCollection',
+    features,
+  };
+}
+
+function traceFeatureCollection(points: TracePoint[]) {
+  if (points.length < 2) return featureCollection([]);
+  return featureCollection([
+    {
+      type: 'Feature',
+      properties: {},
+      geometry: {
+        type: 'LineString',
+        coordinates: points.map((point) => toLngLat(point.latLng)),
+      },
+    },
+  ]);
+}
+
+function ringToCoordinates(points: LatLngPoint[]) {
+  const coordinates = points.map(toLngLat);
+  const first = coordinates[0];
+  const last = coordinates[coordinates.length - 1];
+  if (first && last && (first[0] !== last[0] || first[1] !== last[1])) {
+    coordinates.push(first);
+  }
+  return coordinates;
+}
+
+function getBoundsForPoints(points: LatLngPoint[]) {
+  if (!points.length) return undefined;
+  const bounds = new mapboxgl.LngLatBounds();
+  points.forEach((point) => bounds.extend(toLngLat(point)));
+  return bounds.isEmpty() ? undefined : bounds;
+}
+
+function getBoundsForFields(fields: Field[]) {
+  const points = fields.flatMap((field) => {
+    if (field.boundary.length) return field.boundary;
+    const point = getFieldWeatherPoint(field);
+    return point ? [point] : [];
+  });
+  return getBoundsForPoints(points);
+}
+
+function getAllFieldsViewKey(fields: Field[]) {
+  return `all:${fields.map((field) => {
+    const points = field.boundary.length
+      ? field.boundary
+      : (() => {
+          const point = getFieldWeatherPoint(field);
+          return point ? [point] : [];
+        })();
+    return `${field.id}:${points.map((point) => `${point.lat.toFixed(6)},${point.lng.toFixed(6)}`).join(';')}`;
+  }).join('|')}`;
+}
+
+function fitMapBounds(
+  map: mapboxgl.Map,
+  bounds: mapboxgl.LngLatBounds,
+  maxZoom: number,
+  padding: number,
+) {
+  map.fitBounds(bounds, {
+    maxZoom,
+    padding,
+    duration: 0,
+  });
+}
+
+function jumpToPoint(map: mapboxgl.Map, point: LatLngPoint, zoom: number) {
+  map.jumpTo({
+    center: toLngLat(point),
+    zoom,
+  });
+}
+
+function projectPoint(map: mapboxgl.Map, point: LatLngPoint): PixelPoint {
+  const projected = map.project(toLngLat(point));
+  return { x: projected.x, y: projected.y };
+}
+
+function getEventPixel(map: mapboxgl.Map, event: PointerEvent): PixelPoint {
+  const rect = map.getCanvasContainer().getBoundingClientRect();
+  return {
+    x: event.clientX - rect.left,
+    y: event.clientY - rect.top,
+  };
+}
+
+function panMapNearEdge(map: mapboxgl.Map, point: PixelPoint) {
+  const canvas = map.getCanvas();
+  const edge = 54;
+  let dx = 0;
+  let dy = 0;
+
+  if (point.x < edge) dx = -18;
+  if (point.x > canvas.clientWidth - edge) dx = 18;
+  if (point.y < edge) dy = -18;
+  if (point.y > canvas.clientHeight - edge) dy = 18;
+
+  if (dx || dy) {
+    map.panBy([dx, dy], { duration: 0 });
+  }
+}
+
+function pixelDistance(a: PixelPoint, b: PixelPoint) {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  return Math.sqrt(dx * dx + dy * dy);
+}
+
 function isMapControlTarget(target: EventTarget | null) {
   return (
     target instanceof Element &&
-    Boolean(target.closest('.leaflet-control, .boundary-node-hit, .boundary-node'))
+    Boolean(target.closest('.mapboxgl-ctrl, .map-search, .map-toolbar, .boundary-node-hit, .boundary-node'))
   );
+}
+
+function getLayerFeatureProperties(event: mapboxgl.MapMouseEvent) {
+  const layerEvent = event as mapboxgl.MapMouseEvent & {
+    features?: Array<{
+      properties?: Record<string, unknown> | null;
+    }>;
+  };
+  return layerEvent.features?.[0]?.properties ?? undefined;
 }
 
 function shortPlaceName(displayName: string) {
   return displayName.split(',').slice(0, 2).join(',').trim() || 'Found';
 }
 
-function toPoint(latLng: L.LatLng): LatLngPoint {
+function getFeatureCenter(feature: MapboxGeocodeFeature | undefined): LatLngPoint | undefined {
+  const coordinates = feature?.center ?? feature?.geometry?.coordinates;
+  if (!coordinates) return undefined;
+  const [lng, lat] = coordinates;
+  return Number.isFinite(lat) && Number.isFinite(lng) ? { lat, lng } : undefined;
+}
+
+function toPoint(latLng: mapboxgl.LngLatLike | mapboxgl.LngLat): LatLngPoint {
+  const normalized = mapboxgl.LngLat.convert(latLng);
   return {
-    lat: Number(latLng.lat.toFixed(6)),
-    lng: Number(latLng.lng.toFixed(6)),
+    lat: Number(normalized.lat.toFixed(6)),
+    lng: Number(normalized.lng.toFixed(6)),
   };
 }
 
-function vertexIcon(color: string, selected: boolean) {
-  return L.divIcon({
-    className: '',
-    html: `<span class="boundary-node-hit" style="--node-color:${color}"><span class="boundary-node ${selected ? 'selected' : ''}"></span></span>`,
-    iconSize: [44, 44],
-    iconAnchor: [22, 22],
-  });
+function toLngLat(point: LatLngPoint): [number, number] {
+  return [point.lng, point.lat];
+}
+
+function createVertexElement(color: string, selected: boolean) {
+  const hit = document.createElement('span');
+  hit.className = 'boundary-node-hit';
+  hit.style.setProperty('--node-color', color);
+
+  const node = document.createElement('span');
+  node.className = selected ? 'boundary-node selected' : 'boundary-node';
+  hit.append(node);
+
+  return hit;
+}
+
+function createReadOnlyVertexElement(color: string) {
+  const hit = document.createElement('span');
+  hit.className = 'boundary-node-hit read-only';
+  hit.style.setProperty('--node-color', color);
+
+  const node = document.createElement('span');
+  node.className = 'boundary-node read-only';
+  hit.append(node);
+
+  return hit;
+}
+
+function escapeHtml(value: string) {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#039;');
 }

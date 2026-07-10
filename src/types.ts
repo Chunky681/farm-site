@@ -7,13 +7,11 @@ export type Field = {
   id: string;
   name: string;
   acres: number;
-  forageType: string;
   color: string;
   latitude?: number;
   longitude?: number;
   boundary: LatLngPoint[];
   holes?: LatLngPoint[][];
-  targetYieldTonsPerAcre: number;
   fertilizerIntervalDays: number;
   active: boolean;
   notes: string;
@@ -58,6 +56,15 @@ export type FertilizerLog = {
   updatedAt: string;
 };
 
+export type FarmTask = {
+  id: string;
+  name: string;
+  description: string;
+  dueDate?: string;
+  createdAt: string;
+  updatedAt: string;
+};
+
 export type AppSettings = {
   farmName: string;
   defaultLatitude?: number;
@@ -71,14 +78,16 @@ export type FarmData = {
   harvests: Harvest[];
   rainLogs: RainLog[];
   fertilizerLogs: FertilizerLog[];
+  tasks: FarmTask[];
   settings: AppSettings;
 };
 
-export type SheetName = 'Fields' | 'Harvests' | 'Rain' | 'Fertilizer';
+export type SheetName = 'Fields' | 'Harvests' | 'Rain' | 'Fertilizer' | 'Tasks';
 
 export type RemoteSheetData = {
   Fields?: Record<string, unknown>[];
   Harvests?: Record<string, unknown>[];
   Rain?: Record<string, unknown>[];
   Fertilizer?: Record<string, unknown>[];
+  Tasks?: Record<string, unknown>[];
 };

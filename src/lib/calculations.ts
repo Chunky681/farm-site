@@ -4,8 +4,11 @@ const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const EARTH_RADIUS_METERS = 6378137;
 const SQUARE_METERS_PER_ACRE = 4046.8564224;
 
-export function todayISO() {
-  return new Date().toISOString().slice(0, 10);
+export function todayISO(date = new Date()) {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
 }
 
 export function parseISODate(value: string) {
@@ -20,11 +23,13 @@ export function daysBetween(start: string, end = todayISO()) {
 
 export function formatDate(value?: string) {
   if (!value) return 'Not set';
+  const date = parseISODate(value);
+  if (Number.isNaN(date.getTime())) return 'Not set';
   return new Intl.DateTimeFormat(undefined, {
     month: 'short',
     day: 'numeric',
     year: 'numeric',
-  }).format(parseISODate(value));
+  }).format(date);
 }
 
 export function formatNumber(value: number, digits = 1) {
@@ -91,9 +96,24 @@ export function calculateBoundaryCenter(boundary: LatLngPoint[]): LatLngPoint | 
 }
 
 export function getFieldWeatherPoint(field: Field): LatLngPoint | undefined {
-  return (
-    calculateBoundaryCenter(field.boundary) ??
-    (field.latitude && field.longitude ? { lat: field.latitude, lng: field.longitude } : undefined)
+  const boundaryCenter = calculateBoundaryCenter(field.boundary);
+  if (isValidMapPoint(boundaryCenter)) return boundaryCenter;
+
+  const savedPoint = { lat: field.latitude, lng: field.longitude };
+  return isValidMapPoint(savedPoint) ? savedPoint : undefined;
+}
+
+function isValidMapPoint(
+  point: { lat?: number; lng?: number } | undefined,
+): point is LatLngPoint {
+  return Boolean(
+    point &&
+    Number.isFinite(point.lat) &&
+    Number.isFinite(point.lng) &&
+    point.lat! >= -90 &&
+    point.lat! <= 90 &&
+    point.lng! >= -180 &&
+    point.lng! <= 180
   );
 }
 
@@ -121,7 +141,7 @@ export function getFieldFertilizer(fieldId: string, fertilizerLogs: FertilizerLo
 }
 
 export function rainTotalSince(logs: RainLog[], fieldId: string, days: number) {
-  const cutoff = new Date(Date.now() - days * MS_PER_DAY).toISOString().slice(0, 10);
+  const cutoff = todayISO(new Date(Date.now() - Math.max(0, days - 1) * MS_PER_DAY));
   return logs
     .filter((log) => log.fieldId === fieldId && log.date >= cutoff)
     .reduce((sum, log) => sum + Number(log.inches || 0), 0);
@@ -169,21 +189,19 @@ export function getFieldStats(field: Field, data: FarmData) {
 
 export function getFarmSummary(data: FarmData) {
   const activeFields = data.fields.filter((field) => field.active);
+  const activeFieldIds = new Set(activeFields.map((field) => field.id));
   const acres = activeFields.reduce((sum, field) => sum + getCalculatedFieldAcres(field), 0);
   const season = new Date().getFullYear().toString();
-  const seasonHarvests = data.harvests.filter((harvest) => harvest.baleDate.startsWith(season));
-  const tons = seasonHarvests.reduce((sum, harvest) => sum + harvestTons(harvest), 0);
-  const rain7 = activeFields.reduce(
-    (sum, field) => sum + rainTotalSince(data.rainLogs, field.id, 7),
-    0,
+  const seasonHarvests = data.harvests.filter(
+    (harvest) => harvest.baleDate.startsWith(season) && activeFieldIds.has(harvest.fieldId),
   );
+  const tons = seasonHarvests.reduce((sum, harvest) => sum + harvestTons(harvest), 0);
 
   return {
     fieldCount: activeFields.length,
     acres,
     seasonTons: tons,
     avgTonsPerAcre: acres ? tons / acres : 0,
-    rain7,
     fertilizerDueCount: activeFields.filter((field) => getFieldStats(field, data).fertilizerDue)
       .length,
   };

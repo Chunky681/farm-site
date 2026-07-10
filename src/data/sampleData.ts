@@ -15,12 +15,10 @@ export const sampleData: FarmData = {
       id: 'field-north-meadow',
       name: 'North Meadow',
       acres: 18,
-      forageType: 'Mixed grass',
       color: '#5f8f3f',
       latitude: 39.8283,
       longitude: -98.5795,
       boundary: [],
-      targetYieldTonsPerAcre: 2.6,
       fertilizerIntervalDays: 55,
       active: true,
       notes: 'Good stand with a low wet corner.',
@@ -31,12 +29,10 @@ export const sampleData: FarmData = {
       id: 'field-creek-bottom',
       name: 'Creek Bottom',
       acres: 11.5,
-      forageType: 'Alfalfa orchardgrass',
       color: '#3d7b8f',
       latitude: 39.835,
       longitude: -98.565,
       boundary: [],
-      targetYieldTonsPerAcre: 3.2,
       fertilizerIntervalDays: 45,
       active: true,
       notes: '',
@@ -63,7 +59,7 @@ export const sampleData: FarmData = {
     {
       id: 'rain-sample-1',
       fieldId: 'field-north-meadow',
-      date: new Date().toISOString().slice(0, 10),
+      date: localTodayISO(),
       inches: 0.32,
       source: 'gauge',
       notes: '',
@@ -84,4 +80,13 @@ export const sampleData: FarmData = {
       updatedAt: now,
     },
   ],
+  tasks: [],
 };
+
+function localTodayISO() {
+  const date = new Date();
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}

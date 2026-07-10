@@ -3,12 +3,10 @@ const SHEET_HEADERS = {
     'id',
     'name',
     'acres',
-    'forageType',
     'color',
     'latitude',
     'longitude',
     'boundaryJson',
-    'targetYieldTonsPerAcre',
     'fertilizerIntervalDays',
     'active',
     'notes',
@@ -40,6 +38,7 @@ const SHEET_HEADERS = {
     'createdAt',
     'updatedAt',
   ],
+  Tasks: ['id', 'name', 'description', 'dueDate', 'createdAt', 'updatedAt'],
   Settings: ['key', 'value', 'notes'],
 };
 
@@ -258,7 +257,7 @@ function normalizeCellValue_(value) {
 function formatValue_(value, header) {
   if (value instanceof Date) {
     const timezone = Session.getScriptTimeZone() || 'Etc/UTC';
-    const dateOnlyHeaders = ['mowDate', 'baleDate', 'date'];
+    const dateOnlyHeaders = ['mowDate', 'baleDate', 'date', 'dueDate'];
     if (dateOnlyHeaders.indexOf(header) >= 0) {
       return Utilities.formatDate(value, timezone, 'yyyy-MM-dd');
     }

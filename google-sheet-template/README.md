@@ -10,4 +10,5 @@ If you prefer manual import, create one tab for each CSV file and keep the tab n
 - `Harvests`
 - `Rain`
 - `Fertilizer`
+- `Tasks`
 - `Settings`
