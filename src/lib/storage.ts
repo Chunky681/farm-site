@@ -24,6 +24,7 @@ export function loadFarmData(): FarmData {
       harvests: parsed.harvests ?? [],
       rainLogs: parsed.rainLogs ?? [],
       fertilizerLogs: parsed.fertilizerLogs ?? [],
+      tasks: parsed.tasks ?? [],
       settings: {
         ...sampleData.settings,
         ...(parsed.settings ?? {}),

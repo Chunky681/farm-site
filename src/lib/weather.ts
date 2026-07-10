@@ -22,6 +22,16 @@ export type FieldWeather = {
   windows: MowWindow[];
 };
 
+export type FieldWeatherLocation = {
+  fieldId: string;
+  latitude: number;
+  longitude: number;
+};
+
+type ForecastResponse = {
+  daily?: Record<string, unknown[]>;
+};
+
 async function withTimeout<T>(
   promise: Promise<T>,
   controller: AbortController,
@@ -53,14 +63,18 @@ async function withTimeout<T>(
   }
 }
 
-export async function fetchFieldWeather(
-  latitude: number,
-  longitude: number,
+export async function fetchFieldsWeather(
+  locations: FieldWeatherLocation[],
   timeoutMs = 12000,
-): Promise<FieldWeather> {
+): Promise<Record<string, FieldWeather>> {
+  if (!locations.length) return {};
+  if (locations.length > 100) {
+    throw new Error('Weather service supports up to 100 fields per request');
+  }
+
   const params = new URLSearchParams({
-    latitude: latitude.toString(),
-    longitude: longitude.toString(),
+    latitude: locations.map((location) => location.latitude).join(','),
+    longitude: locations.map((location) => location.longitude).join(','),
     daily:
       'precipitation_sum,precipitation_probability_max,wind_speed_10m_max,temperature_2m_max,temperature_2m_min',
     temperature_unit: 'fahrenheit',
@@ -74,7 +88,6 @@ export async function fetchFieldWeather(
   const controller = new AbortController();
   const startedAt = Date.now();
 
-  let json: { daily?: Record<string, unknown[]> };
   const requestUrl = `https://api.open-meteo.com/v1/forecast?${params.toString()}`;
   const response = await withTimeout(
     fetch(requestUrl, {
@@ -89,13 +102,28 @@ export async function fetchFieldWeather(
   }
 
   const remainingTimeoutMs = Math.max(1000, timeoutMs - (Date.now() - startedAt));
-  json = await withTimeout(
-    response.json() as Promise<{ daily?: Record<string, unknown[]> }>,
+  const json = await withTimeout(
+    response.json() as Promise<ForecastResponse | ForecastResponse[]>,
     controller,
     remainingTimeoutMs,
   );
 
-  const daily = json.daily ?? {};
+  const responses = Array.isArray(json) ? json : [json];
+  if (responses.length !== locations.length) {
+    throw new Error('Weather service returned an incomplete field forecast');
+  }
+
+  const updatedAt = new Date().toISOString();
+  return Object.fromEntries(
+    locations.map((location, index) => [
+      location.fieldId,
+      parseFieldWeather(responses[index], updatedAt),
+    ]),
+  );
+}
+
+function parseFieldWeather(json: ForecastResponse, updatedAt: string): FieldWeather {
+  const daily = json?.daily ?? {};
   const times = Array.isArray(daily.time) ? daily.time.map(String) : [];
   const days: WeatherDay[] = times.map((date: string, index: number) => ({
     date,
@@ -111,15 +139,17 @@ export async function fetchFieldWeather(
   }
 
   return {
-    updatedAt: new Date().toISOString(),
+    updatedAt,
     days,
     windows: scoreMowWindows(days),
   };
 }
 
 export function scoreMowWindows(days: WeatherDay[]): MowWindow[] {
-  const today = new Date().toISOString().slice(0, 10);
-  const future = days.filter((day) => day.date >= today);
+  // The API response contains seven past days followed by seven forecast days.
+  // Selecting the final seven avoids dropping a field's local "today" when the
+  // browser and field are in different time zones.
+  const future = days.slice(-7);
   const windows: MowWindow[] = [];
 
   future.forEach((day, index) => {
