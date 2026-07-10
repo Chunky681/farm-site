@@ -490,7 +490,8 @@ export function FieldMap({
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReadyKey) return;
-    if (!map.isStyleLoaded()) {
+    const mapStructureReady = hasRequiredMapStructure(map);
+    if (!mapStructureReady && !map.isStyleLoaded()) {
       const retryWhenStyleLoads = () => setMapReadyKey((key) => key + 1);
       map.once('style.load', retryWhenStyleLoads);
       return () => {
@@ -500,7 +501,7 @@ export function FieldMap({
 
     try {
       map.stop();
-      ensureMapLayers(map);
+      if (!mapStructureReady) ensureMapLayers(map);
       clearMarkers();
       const fieldFeatures: Feature[] = [];
       const incompleteFeatures: Feature[] = [];
@@ -758,7 +759,7 @@ export function FieldMap({
 
   function updateTracePreview(points: TracePoint[]) {
     const map = mapRef.current;
-    if (!map || !map.isStyleLoaded()) return;
+    if (!map || !map.getSource(TRACE_SOURCE_ID)) return;
     setGeoJsonSource(map, TRACE_SOURCE_ID, traceFeatureCollection(points));
   }
 
@@ -1363,6 +1364,21 @@ function ensureMapLayers(map: mapboxgl.Map) {
       },
     });
   }
+}
+
+function hasRequiredMapStructure(map: mapboxgl.Map) {
+  return Boolean(
+    map.getSource(FIELD_SOURCE_ID) &&
+    map.getSource(INCOMPLETE_SOURCE_ID) &&
+    map.getSource(HOLE_SOURCE_ID) &&
+    map.getSource(TRACE_SOURCE_ID) &&
+    map.getLayer(FIELD_FILL_LAYER_ID) &&
+    map.getLayer(FIELD_LINE_LAYER_ID) &&
+    map.getLayer(INCOMPLETE_LAYER_ID) &&
+    map.getLayer(HOLE_FILL_LAYER_ID) &&
+    map.getLayer(HOLE_LINE_LAYER_ID) &&
+    map.getLayer(TRACE_LAYER_ID)
+  );
 }
 
 function setGeoJsonSource(map: mapboxgl.Map, sourceId: string, data: FeatureCollection) {
